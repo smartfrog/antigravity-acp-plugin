@@ -156,6 +156,12 @@ describe("ACP Integration (fake-agy stdio)", () => {
     expect(reasoning1).toContain("Thinking about the request");
     expect(toolCalls1).toHaveLength(1);
     expect(toolResults1).toHaveLength(1);
+    expect(toolCalls1[0]?.type === "tool-call" && toolCalls1[0].providerMetadata).toEqual({
+      antigravity: { acpTool: true },
+    });
+    expect(toolResults1[0]?.type === "tool-result" && toolResults1[0].providerMetadata).toEqual({
+      antigravity: { acpTool: true },
+    });
     expect(finish1?.type === "finish" && finish1.usage.inputTokens.total).toBe(120);
     // Must contain full handoff of prior turn!
     expect(text1).toContain("<opencode_conversation_history>");

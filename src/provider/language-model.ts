@@ -478,6 +478,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                     input: inputJson,
                     providerExecuted: true,
                     dynamic: true,
+                    providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                   });
                 }
                 if (update.status === "completed" || update.status === "failed") {
@@ -495,6 +496,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                       result: outText,
                       isError: update.status === "failed",
                       dynamic: true,
+                      providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                     });
                   }
                 }
@@ -521,6 +523,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                       input: "{}",
                       providerExecuted: true,
                       dynamic: true,
+                      providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                     });
                   }
                   const rec = emittedToolCalls.get(callId)!;
@@ -537,6 +540,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                       result: outText,
                       isError: update.status === "failed",
                       dynamic: true,
+                      providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                     });
                   }
                 }
@@ -575,6 +579,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                   toolName: rec.name,
                   result: "Completed",
                   dynamic: true,
+                  providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                 });
               }
             }

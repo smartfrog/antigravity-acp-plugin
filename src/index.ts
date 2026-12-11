@@ -10,6 +10,7 @@ import {
   type DiscoveredModel,
 } from "./acp/models.js";
 import { PLUGIN_ID, PROVIDER_ID, resolveConfig } from "./config.js";
+import { sanitizeMessagesForExternalProvider } from "./context/sanitize-external.js";
 import { TempAttachmentStore } from "./context/serializer.js";
 import type { SyncedSessionState } from "./context/sync.js";
 import { filterBridgedTools, HttpMcpBridge } from "./mcp/bridge.js";
@@ -188,6 +189,20 @@ export const antigravityAcpPlugin = Plugin.define({
       },
       { providerID: PROVIDER_ID },
     );
+
+    // 4b. Fold Antigravity's provider-executed tool history into plain assistant text whenever
+    //     another provider runs in the same session (primary turn, compaction, generate, title).
+    //     OpenCode persists `providerExecuted: true` tool parts inside assistant messages, which
+    //     `google-interactions`, `gemini`, `openai-chat`, `bedrock-converse`, `mistral-chat`,
+    //     `cohere-chat`, and `anthropic-messages` reject on cross-provider handoff.
+    for (const hookName of ["context", "compaction", "generate", "title"] as const) {
+      await context.session.hook(hookName, (event) => {
+        if (event.model.providerID === PROVIDER_ID) return;
+        sanitizeMessagesForExternalProvider(event.messages as never[], {
+          targetProviderID: event.model.providerID,
+        });
+      });
+    }
 
     // 5. Provide our custom LanguageModelV3 implementation for `antigravity/*`.
     await context.aisdk.hook(

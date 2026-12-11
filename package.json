@@ -1,0 +1,40 @@
+{
+  "name": "opencode-antigravity-acp",
+  "version": "0.1.0",
+  "description": "OpenCode v2 plugin for Google Antigravity via official agy acp with full mid-session context handoff and delta sync.",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./dist/index.js",
+    "./server": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "smoke": "tsx scripts/smoke-agy.ts"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@agentclientprotocol/sdk": "^2.13.2",
+    "@ai-sdk/provider": "3.0.19",
+    "@opencode/plugin": "2.5.1",
+    "@types/node": "^24.0.0",
+    "effect": "^4.0.0",
+    "tsup": "^8.5.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0",
+    "zod": "^4.0.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

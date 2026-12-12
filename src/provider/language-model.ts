@@ -20,6 +20,9 @@ import {
   planContextSync,
   type SyncedSessionState,
 } from "../context/sync.js";
+import type { SteerCoordinator } from "../context/steer.js";
+
+const DEFAULT_CANCEL_YIELD_TIMEOUT_MS = 10_000;
 
 export interface SessionTurnMetadata {
   readonly sessionID: string;
@@ -44,6 +47,9 @@ export interface AntigravityLanguageModelDeps {
   readonly getTurnMetadata: (options: LanguageModelV3CallOptions) => SessionTurnMetadata;
   readonly getMcpServers: (sessionID: string) => Promise<McpServer[]>;
   readonly getSystemPromptAppend: (sessionID: string) => string | undefined;
+  readonly steerCoordinator?: SteerCoordinator;
+  /** Maximum wait (ms) for agy to settle session/prompt after Soft-Yield session/cancel. */
+  readonly cancelYieldTimeoutMs?: number;
   readonly onTurnStart?: (meta: SessionTurnMetadata) => void;
   readonly onTurnEnd?: (meta: SessionTurnMetadata) => void;
 }
@@ -381,6 +387,8 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       tempStore,
     );
 
+    let onStreamCancelled: (() => void) | null = null;
+
     const stream = new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         let reasoningId: string | null = null;
@@ -390,10 +398,33 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
         let latestUsage: LanguageModelV3Usage = emptyUsage();
         let lastContextUsed: number | undefined;
         let lastContextSize: number | undefined;
+        let sawAnyUpdate = false;
+        let steerPending = false;
+        let softYieldTriggered = false;
+        let streamFinalized = false;
+        let graceTimer: NodeJS.Timeout | null = null;
+        let cancelFallbackTimer: NodeJS.Timeout | null = null;
+        let unregisterSteer: (() => void) | null = null;
+
+        const inFlightTools = new Set<string>();
         const emittedToolCalls = new Map<
           string,
           { name: string; inputJson: string; emittedResult: boolean }
         >();
+
+        const clearGraceTimer = () => {
+          if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+        };
+
+        const clearCancelFallbackTimer = () => {
+          if (cancelFallbackTimer) {
+            clearTimeout(cancelFallbackTimer);
+            cancelFallbackTimer = null;
+          }
+        };
 
         const closeReasoning = () => {
           if (reasoningId) {
@@ -409,14 +440,116 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
           }
         };
 
+        const persistWatermark = async () => {
+          await stateStore.set(meta.sessionID, {
+            agySessionId,
+            cwd: meta.cwd,
+            syncedUserHashes: syncPlan.nextUserHashes,
+            lastAssistantSignature: computeAssistantSignature(collectedAssistantText),
+            lastModelId: this.modelId,
+            lastThoughtLevel: thoughtLevel,
+            lastUpdatedAt: Date.now(),
+          });
+        };
+
         controller.enqueue({ type: "stream-start", warnings: [] });
         this.deps.onTurnStart?.(meta);
 
-        const unsubscribe = acpClient.subscribeSession(
+        let unsubscribe: () => void = () => {};
+
+        const finalizeTurn = async (response: {
+          stopReason?: StopReason | string;
+          usage?: RawAcpUsage;
+        }) => {
+          if (streamFinalized) return;
+          streamFinalized = true;
+          clearGraceTimer();
+          clearCancelFallbackTimer();
+          unregisterSteer?.();
+          unregisterSteer = null;
+          unsubscribe();
+
+          closeReasoning();
+          closeText();
+
+          // Close any tool calls that didn't emit a terminal update
+          for (const [callId, rec] of emittedToolCalls.entries()) {
+            if (!rec.emittedResult) {
+              rec.emittedResult = true;
+              controller.enqueue({
+                type: "tool-result",
+                toolCallId: callId,
+                toolName: rec.name,
+                result: softYieldTriggered ? "Cancelled for steering" : "Completed",
+                dynamic: true,
+                providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
+              });
+            }
+          }
+
+          latestUsage = extractUsage(response.usage, {
+            used: lastContextUsed,
+            size: lastContextSize ?? this.deps.contextLimit,
+          });
+
+          // Persist the updated watermark BEFORE closing the stream so the next turn immediately
+          // resumes this warm agy session with exact sync state (zero prompt-cache loss).
+          await persistWatermark();
+
+          controller.enqueue({
+            type: "finish",
+            finishReason: softYieldTriggered
+              ? { unified: "stop", raw: "steer_yield" }
+              : mapStopReason(response.stopReason),
+            usage: latestUsage,
+          });
+          controller.close();
+          this.deps.onTurnEnd?.(meta);
+        };
+
+        const triggerSoftYield = () => {
+          if (softYieldTriggered || streamFinalized) return;
+          softYieldTriggered = true;
+          clearGraceTimer();
+          void acpClient.cancel(agySessionId);
+
+          const cancelTimeoutMs =
+            this.deps.cancelYieldTimeoutMs ?? DEFAULT_CANCEL_YIELD_TIMEOUT_MS;
+          cancelFallbackTimer = setTimeout(() => {
+            cancelFallbackTimer = null;
+            void finalizeTurn({ stopReason: "cancelled" });
+          }, cancelTimeoutMs);
+          cancelFallbackTimer.unref?.();
+        };
+
+        const maybeYieldAtBoundary = () => {
+          if (steerPending && !softYieldTriggered && !streamFinalized && inFlightTools.size === 0) {
+            triggerSoftYield();
+          }
+        };
+
+        onStreamCancelled = () => {
+          if (streamFinalized) return;
+          streamFinalized = true;
+          clearGraceTimer();
+          clearCancelFallbackTimer();
+          unregisterSteer?.();
+          unregisterSteer = null;
+          unsubscribe();
+          void acpClient.cancel(agySessionId);
+          if (sawAnyUpdate) {
+            void persistWatermark().catch(() => {});
+          }
+          this.deps.onTurnEnd?.(meta);
+        };
+
+        unsubscribe = acpClient.subscribeSession(
           agySessionId,
           (notification: SessionNotification) => {
+            if (streamFinalized) return;
             const update = notification.update;
             if (!update || typeof update !== "object") return;
+            sawAnyUpdate = true;
 
             switch (update.sessionUpdate) {
               case "agent_thought_chunk": {
@@ -482,6 +615,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                   });
                 }
                 if (update.status === "completed" || update.status === "failed") {
+                  inFlightTools.delete(callId);
                   const rec = emittedToolCalls.get(callId)!;
                   if (!rec.emittedResult) {
                     rec.emittedResult = true;
@@ -499,6 +633,9 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                       providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                     });
                   }
+                  maybeYieldAtBoundary();
+                } else {
+                  inFlightTools.add(callId);
                 }
                 break;
               }
@@ -507,6 +644,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                 const callId = update.toolCallId;
                 const existing = emittedToolCalls.get(callId);
                 if (update.status === "completed" || update.status === "failed") {
+                  inFlightTools.delete(callId);
                   closeReasoning();
                   closeText();
                   const toolName = existing?.name ?? update.title ?? "antigravity_tool";
@@ -543,6 +681,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                       providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                     });
                   }
+                  maybeYieldAtBoundary();
                 }
                 break;
               }
@@ -563,61 +702,67 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
           },
         );
 
+        if (config.steer && this.deps.steerCoordinator) {
+          unregisterSteer = this.deps.steerCoordinator.registerTurn(meta.sessionID, {
+            onSteerStateChange: (hasPendingSteer) => {
+              if (softYieldTriggered || streamFinalized) return;
+              steerPending = hasPendingSteer;
+              if (!hasPendingSteer) {
+                clearGraceTimer();
+                return;
+              }
+              if (inFlightTools.size === 0) {
+                triggerSoftYield();
+              } else if (config.steerToolGraceMs > 0 && !graceTimer) {
+                graceTimer = setTimeout(() => {
+                  graceTimer = null;
+                  if (steerPending && !softYieldTriggered && !streamFinalized) {
+                    triggerSoftYield();
+                  }
+                }, config.steerToolGraceMs);
+                graceTimer.unref?.();
+              }
+            },
+          });
+        }
+
         acpClient
           .prompt(agySessionId, promptBlocks, options.abortSignal)
-          .then(async (response) => {
-            closeReasoning();
-            closeText();
+          .then((response) => {
+            const rawUsage = (response as unknown as { usage?: RawAcpUsage }).usage;
+            return finalizeTurn({
+              stopReason: response.stopReason,
+              usage: rawUsage,
+            });
+          })
+          .catch(async (error) => {
+            if (softYieldTriggered) {
+              // Some ACP servers reject `session/prompt` with -32800 on `session/cancel`
+              // instead of resolving with `{ stopReason: "cancelled" }`. Finalize cleanly.
+              await finalizeTurn({ stopReason: "cancelled" });
+              return;
+            }
+            if (streamFinalized) return;
+            streamFinalized = true;
+            clearGraceTimer();
+            clearCancelFallbackTimer();
+            unregisterSteer?.();
+            unregisterSteer = null;
+            unsubscribe();
 
-            // Close any tool calls that didn't emit a terminal update
-            for (const [callId, rec] of emittedToolCalls.entries()) {
-              if (!rec.emittedResult) {
-                rec.emittedResult = true;
-                controller.enqueue({
-                  type: "tool-result",
-                  toolCallId: callId,
-                  toolName: rec.name,
-                  result: "Completed",
-                  dynamic: true,
-                  providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
-                });
-              }
+            if (options.abortSignal?.aborted && sawAnyUpdate) {
+              await persistWatermark().catch(() => {});
             }
 
-            const rawUsage = (response as unknown as { usage?: RawAcpUsage }).usage;
-            latestUsage = extractUsage(rawUsage, {
-              used: lastContextUsed,
-              size: lastContextSize ?? this.deps.contextLimit,
-            });
-
-            // Persist the updated watermark so future turns know exact sync point!
-            await stateStore.set(meta.sessionID, {
-              agySessionId,
-              cwd: meta.cwd,
-              syncedUserHashes: syncPlan.nextUserHashes,
-              lastAssistantSignature: computeAssistantSignature(collectedAssistantText),
-              lastModelId: this.modelId,
-              lastThoughtLevel: thoughtLevel,
-              lastUpdatedAt: Date.now(),
-            });
-
-            controller.enqueue({
-              type: "finish",
-              finishReason: mapStopReason(response.stopReason),
-              usage: latestUsage,
-            });
-            controller.close();
-          })
-          .catch((error) => {
             closeReasoning();
             closeText();
             controller.enqueue({ type: "error", error });
             controller.close();
-          })
-          .finally(() => {
-            unsubscribe();
             this.deps.onTurnEnd?.(meta);
           });
+      },
+      cancel: () => {
+        onStreamCancelled?.();
       },
     });
 

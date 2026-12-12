@@ -29,6 +29,7 @@ const sessions = new Map<
 >();
 
 const pendingPermissions = new Map<number, (result: unknown) => void>();
+const activePrompts = new Map<string, { cancel: () => void }>();
 
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
@@ -162,6 +163,12 @@ rl.on("line", (line) => {
       break;
     }
 
+    case "session/cancel": {
+      const sessionId = String(msg.params?.sessionId ?? "");
+      activePrompts.get(sessionId)?.cancel();
+      break;
+    }
+
     case "session/prompt": {
       const sessionId = String(msg.params?.sessionId ?? "");
       const sess = sessions.get(sessionId);
@@ -173,133 +180,336 @@ rl.on("line", (line) => {
         .map((b) => b.text!)
         .join("\n");
 
+      if (activePrompts.has(sessionId)) {
+        send({
+          id: msg.id,
+          error: { code: -32000, message: `Concurrent session/prompt on ${sessionId}` },
+        });
+        break;
+      }
+
       if (sess) sess.history.push(joinedText);
 
-      void (async () => {
-        // Trigger a permission request if the prompt asks for it
-        if (joinedText.includes("TRIGGER_PERMISSION")) {
-          const permId = ++reqCounter;
-          const permPromise = new Promise<unknown>((resolve) => {
-            pendingPermissions.set(permId, resolve);
-          });
-          send({
-            id: permId,
-            method: "session/request_permission",
-            params: {
-              sessionId,
-              toolCall: {
-                toolCallId: "perm-tc-1",
-                title: "Run shell command: echo hi",
-                kind: "execute",
-              },
-              options: [
-                { optionId: "allow", name: "Allow once", kind: "allow_once" },
-                { optionId: "reject", name: "Reject", kind: "reject_once" },
-              ],
-            },
-          });
-          await permPromise;
+      let cancelled = false;
+      const cancelWaiters: Array<() => void> = [];
+      const onCancel = () => {
+        if (cancelled) return;
+        cancelled = true;
+        while (cancelWaiters.length > 0) {
+          cancelWaiters.shift()!();
         }
+      };
+      activePrompts.set(sessionId, { cancel: onCancel });
 
-        // Emit thinking chunk
-        send({
-          method: "session/update",
-          params: {
-            sessionId,
-            update: {
-              sessionUpdate: "agent_thought_chunk",
-              content: { type: "text", text: "Thinking about the request..." },
-            },
-          },
+      const waitAbortable = (ms: number): Promise<boolean> => {
+        if (cancelled) return Promise.resolve(true);
+        return new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            const idx = cancelWaiters.indexOf(wake);
+            if (idx >= 0) cancelWaiters.splice(idx, 1);
+            resolve(false);
+          }, ms);
+          const wake = () => {
+            clearTimeout(timer);
+            resolve(true);
+          };
+          cancelWaiters.push(wake);
         });
+      };
 
-        // Emit a native tool call + completion
-        send({
-          method: "session/update",
-          params: {
-            sessionId,
-            update: {
-              sessionUpdate: "tool_call",
-              toolCallId: "tc-read-1",
-              title: "read_file",
-              kind: "read",
-              status: "in_progress",
-              rawInput: { path: "README.md" },
-            },
-          },
-        });
-
-        send({
-          method: "session/update",
-          params: {
-            sessionId,
-            update: {
-              sessionUpdate: "tool_call_update",
-              toolCallId: "tc-read-1",
-              status: "completed",
-              content: [{ type: "content", content: { type: "text", text: "file contents" } }],
-            },
-          },
-        });
-
-        // Echo back what we received (including sessionId and turn count) so tests can assert exact handoff/delta behavior
-        const sysPart =
-          sess?.history.length === 1 && sess.systemPromptAppend
-            ? `\n[SYS_APPEND_LEN=${sess.systemPromptAppend.length}] ${sess.systemPromptAppend}`
-            : "";
-        const reply = `[session=${sessionId} model=${sess?.model}/${sess?.thoughtLevel} turns=${sess?.history.length} promptLen=${joinedText.length}] ECHO: ${joinedText}${sysPart}`;
-        send({
-          method: "session/update",
-          params: {
-            sessionId,
-            update: {
-              sessionUpdate: "agent_message_chunk",
-              content: { type: "text", text: reply },
-            },
-          },
-        });
-
-        if (joinedText.includes("MULTI_STEP_USAGE")) {
-          // Simulate agy acp emitting per-step context window usage_update notifications
-          // followed by a cumulative multi-step PromptResponse.usage (like a 42-step agentic turn).
-          for (const used of [0, 9221, 180_000]) {
+      void (async () => {
+        try {
+          if (joinedText.includes("LONG_TOOL_LOOP")) {
             send({
               method: "session/update",
               params: {
                 sessionId,
                 update: {
-                  sessionUpdate: "usage_update",
-                  used,
-                  size: 1_048_576,
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-slow-1",
+                  title: "slow_build",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { cmd: "cmake --build ." },
                 },
               },
             });
+
+            const cancelledDuringTool = await waitAbortable(180);
+            if (cancelledDuringTool) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: `[session=${sessionId}] CANCELLED_DURING_TOOL` },
+                  },
+                },
+              });
+              send({
+                id: msg.id,
+                result: {
+                  stopReason: "cancelled",
+                  usage: { inputTokens: 80, outputTokens: 10 },
+                },
+              });
+              return;
+            }
+
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tc-slow-1",
+                  status: "completed",
+                  content: [{ type: "content", content: { type: "text", text: "build succeeded" } }],
+                },
+              },
+            });
+
+            const cancelledAtBoundary = await waitAbortable(220);
+            if (cancelledAtBoundary) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: {
+                      type: "text",
+                      text: `[session=${sessionId}] YIELDED_AT_BOUNDARY`,
+                    },
+                  },
+                },
+              });
+              send({
+                id: msg.id,
+                result: {
+                  stopReason: "cancelled",
+                  usage: { inputTokens: 100, outputTokens: 20 },
+                },
+              });
+              return;
+            }
+
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-step-2",
+                  title: "second_step",
+                  kind: "execute",
+                  status: "completed",
+                  content: [{ type: "content", content: { type: "text", text: "step 2 done" } }],
+                },
+              },
+            });
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: {
+                    type: "text",
+                    text: `[session=${sessionId}] COMPLETED_ALL_STEPS`,
+                  },
+                },
+              },
+            });
+            send({
+              id: msg.id,
+              result: {
+                stopReason: "end_turn",
+                usage: { inputTokens: 150, outputTokens: 40 },
+              },
+            });
+            return;
+          }
+
+          if (joinedText.includes("LONG_THINKING") || joinedText.includes("CANCEL_REJECT_ERROR")) {
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_thought_chunk",
+                  content: { type: "text", text: "Deep thinking..." },
+                },
+              },
+            });
+            const wasCancelled = await waitAbortable(1500);
+            if (wasCancelled) {
+              // Small delay to exercise per-session prompt serialization on rapid follow-up
+              await new Promise((r) => setTimeout(r, 60));
+              if (joinedText.includes("CANCEL_REJECT_ERROR")) {
+                send({
+                  id: msg.id,
+                  error: { code: -32800, message: "Request cancelled" },
+                });
+                return;
+              }
+              send({
+                id: msg.id,
+                result: {
+                  stopReason: "cancelled",
+                  usage: { inputTokens: 90, outputTokens: 15 },
+                },
+              });
+              return;
+            }
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `[session=${sessionId}] FINISHED_THINKING` },
+                },
+              },
+            });
+            send({
+              id: msg.id,
+              result: {
+                stopReason: "end_turn",
+                usage: { inputTokens: 90, outputTokens: 25 },
+              },
+            });
+            return;
+          }
+
+          // Trigger a permission request if the prompt asks for it
+          if (joinedText.includes("TRIGGER_PERMISSION")) {
+            const permId = ++reqCounter;
+            const permPromise = new Promise<unknown>((resolve) => {
+              pendingPermissions.set(permId, resolve);
+            });
+            send({
+              id: permId,
+              method: "session/request_permission",
+              params: {
+                sessionId,
+                toolCall: {
+                  toolCallId: "perm-tc-1",
+                  title: "Run shell command: echo hi",
+                  kind: "execute",
+                },
+                options: [
+                  { optionId: "allow", name: "Allow once", kind: "allow_once" },
+                  { optionId: "reject", name: "Reject", kind: "reject_once" },
+                ],
+              },
+            });
+            await permPromise;
+          }
+
+          // Emit thinking chunk
+          send({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: "Thinking about the request..." },
+              },
+            },
+          });
+
+          // Emit a native tool call + completion
+          send({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call",
+                toolCallId: "tc-read-1",
+                title: "read_file",
+                kind: "read",
+                status: "in_progress",
+                rawInput: { path: "README.md" },
+              },
+            },
+          });
+
+          send({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "tc-read-1",
+                status: "completed",
+                content: [{ type: "content", content: { type: "text", text: "file contents" } }],
+              },
+            },
+          });
+
+          // Echo back what we received (including sessionId and turn count) so tests can assert exact handoff/delta behavior
+          const sysPart =
+            sess?.history.length === 1 && sess.systemPromptAppend
+              ? `\n[SYS_APPEND_LEN=${sess.systemPromptAppend.length}] ${sess.systemPromptAppend}`
+              : "";
+          const reply = `[session=${sessionId} model=${sess?.model}/${sess?.thoughtLevel} turns=${sess?.history.length} promptLen=${joinedText.length}] ECHO: ${joinedText}${sysPart}`;
+          send({
+            method: "session/update",
+            params: {
+              sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: reply },
+              },
+            },
+          });
+
+          if (joinedText.includes("MULTI_STEP_USAGE")) {
+            // Simulate agy acp emitting per-step context window usage_update notifications
+            // followed by a cumulative multi-step PromptResponse.usage (like a 42-step agentic turn).
+            for (const used of [0, 9221, 180_000]) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "usage_update",
+                    used,
+                    size: 1_048_576,
+                  },
+                },
+              });
+            }
+
+            send({
+              id: msg.id,
+              result: {
+                stopReason: "end_turn",
+                usage: {
+                  inputTokens: 200_000,
+                  cachedReadTokens: 9_685_056,
+                  cachedWriteTokens: 0,
+                  outputTokens: 49_684,
+                  thoughtTokens: 37_638,
+                  totalTokens: 9_934_740,
+                },
+              },
+            });
+            return;
           }
 
           send({
             id: msg.id,
             result: {
               stopReason: "end_turn",
-              usage: {
-                inputTokens: 200_000,
-                cachedReadTokens: 9_685_056,
-                cachedWriteTokens: 0,
-                outputTokens: 49_684,
-                thoughtTokens: 37_638,
-                totalTokens: 9_934_740,
-              },
+              usage: { inputTokens: 120, outputTokens: 45, thoughtTokens: 10 },
             },
           });
-          return;
+        } finally {
+          activePrompts.delete(sessionId);
         }
-
-        send({
-          id: msg.id,
-          result: {
-            stopReason: "end_turn",
-            usage: { inputTokens: 120, outputTokens: 45, thoughtTokens: 10 },
-          },
-        });
       })();
       break;
     }

@@ -60,6 +60,7 @@ export class AcpClientManager {
   private startPromise: Promise<void> | null = null;
 
   private readonly sessionListeners = new Map<string, Set<SessionUpdateHandler>>();
+  private readonly sessionPromptChains = new Map<string, Promise<void>>();
   private permissionHandler: PermissionHandler | null = null;
   private activeTurns = 0;
   private idleTimer: NodeJS.Timeout | null = null;
@@ -131,6 +132,7 @@ export class AcpClientManager {
         this.process = null;
         this.connection = null;
         this.initResponse = null;
+        this.sessionPromptChains.clear();
         this.clearIdleTimer();
       }
     });
@@ -140,6 +142,7 @@ export class AcpClientManager {
         this.process = null;
         this.connection = null;
         this.initResponse = null;
+        this.sessionPromptChains.clear();
         this.clearIdleTimer();
       }
     });
@@ -297,33 +300,60 @@ export class AcpClientManager {
     promptBlocks: ContentBlock[],
     signal?: AbortSignal,
   ): Promise<PromptResponse> {
-    await this.ensureStarted();
-    this.activeTurns += 1;
-    this.clearIdleTimer();
-
-    const onAbort = () => {
-      void this.cancel(sessionId);
-    };
-    if (signal) {
-      if (signal.aborted) {
-        this.activeTurns = Math.max(0, this.activeTurns - 1);
-        this.touchActivity();
-        throw new Error("Aborted before prompt started.");
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) {
+      throw new Error("Aborted before prompt started.");
     }
 
+    // Serialize `session/prompt` per ACP session so a follow-up turn (e.g. after Soft-Yield or
+    // manual `Esc` cancel) never races with an in-flight `session/cancel` on the same sessionId.
+    const previous = this.sessionPromptChains.get(sessionId);
+    let releaseTurn!: () => void;
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    this.sessionPromptChains.set(sessionId, turnGate);
+
     try {
-      return await this.connection!.agent.request("session/prompt", {
-        sessionId,
-        prompt: promptBlocks,
-      });
-    } finally {
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
+      if (previous) {
+        await waitForPromiseAbortable(previous, signal);
       }
-      this.activeTurns = Math.max(0, this.activeTurns - 1);
-      this.touchActivity();
+      if (signal?.aborted) {
+        throw new Error("Aborted before prompt started.");
+      }
+
+      await this.ensureStarted();
+      this.activeTurns += 1;
+      this.clearIdleTimer();
+
+      const onAbort = () => {
+        void this.cancel(sessionId);
+      };
+      if (signal) {
+        if (signal.aborted) {
+          this.activeTurns = Math.max(0, this.activeTurns - 1);
+          this.touchActivity();
+          throw new Error("Aborted before prompt started.");
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      try {
+        return await this.connection!.agent.request("session/prompt", {
+          sessionId,
+          prompt: promptBlocks,
+        });
+      } finally {
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+        this.activeTurns = Math.max(0, this.activeTurns - 1);
+        this.touchActivity();
+      }
+    } finally {
+      releaseTurn();
+      if (this.sessionPromptChains.get(sessionId) === turnGate) {
+        this.sessionPromptChains.delete(sessionId);
+      }
     }
   }
 
@@ -356,6 +386,7 @@ export class AcpClientManager {
 
   async stopProcess(): Promise<void> {
     this.clearIdleTimer();
+    this.sessionPromptChains.clear();
     const child = this.process;
     this.process = null;
     this.connection = null;
@@ -373,4 +404,17 @@ export class AcpClientManager {
     this.sessionListeners.clear();
     await this.stopProcess();
   }
+}
+
+function waitForPromiseAbortable(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (!signal) return promise.catch(() => {});
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => resolve();
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.finally(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    });
+  });
 }

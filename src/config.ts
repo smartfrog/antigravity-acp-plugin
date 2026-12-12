@@ -12,14 +12,17 @@ const CHARS_PER_TOKEN_ESTIMATE = 4;
  * Parses a human-friendly duration string like "30s", "15m", "1h", or a number of milliseconds.
  * Returns 0 to disable timeout.
  */
-export function parseDurationMs(value: string | number): number {
+export function parseDurationMs(
+  value: string | number,
+  fallbackMs = 15 * 60 * 1000,
+): number {
   if (typeof value === "number") {
-    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : 15 * 60 * 1000;
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : fallbackMs;
   }
   const trimmed = value.trim().toLowerCase();
   if (trimmed === "0" || trimmed === "off" || trimmed === "false") return 0;
   const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/.exec(trimmed);
-  if (!match) return 15 * 60 * 1000;
+  if (!match) return fallbackMs;
   const amount = Number.parseFloat(match[1]!);
   const unit = match[2] ?? "ms";
   switch (unit) {
@@ -58,6 +61,10 @@ export const PluginConfigSchema = z
     systemPromptAppend: z.union([z.string(), z.boolean()]).default(true),
     /** Disable telemetry flag passed to agy acp */
     disableTelemetry: z.boolean().default(true),
+    /** Enable cooperative Soft-Yield steering when OpenCode enqueues `delivery: "steer"` inbox items mid-turn */
+    steer: z.boolean().default(true),
+    /** Optional grace timeout (ms or duration string like "15s") before cancelling an in-flight tool on steer; 0 = wait for tool completion (matches native OpenCode) */
+    steerToolGraceMs: z.union([z.string(), z.number()]).default(0),
   })
   .strict();
 
@@ -75,6 +82,8 @@ export interface PluginConfig {
   readonly excludeTools: readonly string[];
   readonly systemPromptAppend: string | boolean;
   readonly disableTelemetry: boolean;
+  readonly steer: boolean;
+  readonly steerToolGraceMs: number;
 }
 
 export function resolveConfig(raw: unknown): PluginConfig {
@@ -94,5 +103,7 @@ export function resolveConfig(raw: unknown): PluginConfig {
     excludeTools: data.excludeTools,
     systemPromptAppend: data.systemPromptAppend,
     disableTelemetry: data.disableTelemetry,
+    steer: data.steer,
+    steerToolGraceMs: parseDurationMs(data.steerToolGraceMs, 0),
   };
 }

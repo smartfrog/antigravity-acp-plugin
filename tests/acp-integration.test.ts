@@ -5,6 +5,7 @@ import { AcpClientManager } from "../src/acp/client.js";
 import { discoverModelsFromAgy } from "../src/acp/models.js";
 import { resolveConfig } from "../src/config.js";
 import { TempAttachmentStore } from "../src/context/serializer.js";
+import { SteerCoordinator } from "../src/context/steer.js";
 import type { SyncedSessionState } from "../src/context/sync.js";
 import { filterBridgedTools, HttpMcpBridge } from "../src/mcp/bridge.js";
 import {
@@ -432,5 +433,318 @@ describe("ACP Integration (fake-agy stdio)", () => {
     expect(text).toContain("BASE_SYSTEM_NOTE");
     expect(text).toContain("CANARY_HEAD_001");
     expect(text).toContain("CANARY_MID_002");
+  });
+
+  it("soft-yields cleanly at tool boundary on steer (never killing in-flight tool) and resumes same agy session", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+
+    const sessionID = "oc-sess-steer-boundary";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      getTurnMetadata: () => ({
+        sessionID,
+        variant: "high",
+        cwd: process.cwd(),
+      }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const turn1Prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "LONG_TOOL_LOOP" }] },
+    ];
+    const res1 = await model.doStream({ prompt: turn1Prompt });
+
+    // Read stream incrementally so we inject the steer message WHILE `tc-slow-1` is in-flight!
+    const parts1: LanguageModelV3StreamPart[] = [];
+    const reader = res1.stream.getReader();
+    let steered = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parts1.push(value);
+      if (!steered && value.type === "tool-call" && value.toolCallId === "tc-slow-1") {
+        steered = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID,
+            inboxID: "msg-steer-1",
+            item: { type: "user", delivery: "steer" },
+          },
+        });
+      }
+    }
+
+    expect(steered).toBe(true);
+    const toolCalls1 = parts1.filter((p) => p.type === "tool-call");
+    const toolResults1 = parts1.filter((p) => p.type === "tool-result");
+    const text1 = parts1
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    const finish1 = parts1.find((p) => p.type === "finish");
+
+    // In-flight tool MUST complete cleanly (never killed!) and step 2 MUST NOT run!
+    expect(toolCalls1.map((t) => t.toolCallId)).toEqual(["tc-slow-1"]);
+    expect(toolResults1[0]?.type === "tool-result" && toolResults1[0].result).toBe("build succeeded");
+    expect(text1).toContain("YIELDED_AT_BOUNDARY");
+    expect(text1).not.toContain("CANCELLED_DURING_TOOL");
+    expect(text1).not.toContain("COMPLETED_ALL_STEPS");
+    expect(finish1?.type === "finish" && finish1.finishReason).toEqual({
+      unified: "stop",
+      raw: "steer_yield",
+    });
+
+    // Watermark must already be persisted before finish!
+    const savedState = await stateStore.get(sessionID);
+    expect(savedState?.agySessionId).toBeTruthy();
+
+    // OpenCode delivers the steer item and starts Turn 2 immediately -> resume-clean on SAME agy session!
+    steerCoordinator.handleEvent({
+      type: "session.inbox.delivered",
+      data: { sessionID, inboxID: "msg-steer-1" },
+    });
+    const turn2Prompt: LanguageModelV3Prompt = [
+      ...turn1Prompt,
+      { role: "assistant", content: [{ type: "text", text: text1 }] },
+      { role: "user", content: [{ type: "text", text: "ALors ?" }] },
+    ];
+    const res2 = await model.doStream({ prompt: turn2Prompt });
+    const parts2 = await collectStream(res2.stream);
+    const text2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+
+    expect(text2).toContain(`session=${savedState!.agySessionId}`);
+    expect(text2).toContain("turns=2");
+    expect(text2).toContain("ALors ?");
+    expect(text2).not.toContain("<opencode_conversation_history>");
+  });
+
+  it("does NOT yield for delivery='queue' items and lets multi-step loop finish naturally", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+
+    const sessionID = "oc-sess-queue-only";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const res = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "LONG_TOOL_LOOP" }] }],
+    });
+
+    const parts: LanguageModelV3StreamPart[] = [];
+    const reader = res.stream.getReader();
+    let queued = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      if (!queued && value.type === "tool-call") {
+        queued = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID,
+            inboxID: "msg-queue-1",
+            item: { type: "user", delivery: "queue" },
+          },
+        });
+      }
+    }
+
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    const finish = parts.find((p) => p.type === "finish");
+    expect(text).toContain("COMPLETED_ALL_STEPS");
+    expect(finish?.type === "finish" && finish.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    });
+  });
+
+  it("soft-yields immediately when no tool is in flight and handles -32800 cancel errors cleanly", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+
+    const sessionID = "oc-sess-thinking-cancel-err";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      getTurnMetadata: () => ({ sessionID, variant: "xhigh", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const turn1Prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "CANCEL_REJECT_ERROR" }] },
+    ];
+    const res1 = await model.doStream({ prompt: turn1Prompt });
+    const parts1: LanguageModelV3StreamPart[] = [];
+    const reader = res1.stream.getReader();
+    let steered = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parts1.push(value);
+      if (!steered && value.type === "reasoning-delta") {
+        steered = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID,
+            inboxID: "msg-steer-thinking",
+            item: { type: "user", delivery: "steer" },
+          },
+        });
+      }
+    }
+
+    const finish1 = parts1.find((p) => p.type === "finish");
+    const error1 = parts1.find((p) => p.type === "error");
+    expect(error1).toBeUndefined();
+    expect(finish1?.type === "finish" && finish1.finishReason).toEqual({
+      unified: "stop",
+      raw: "steer_yield",
+    });
+
+    // Follow-up turn immediately resumes the same agy session without concurrent prompt collision
+    steerCoordinator.handleEvent({
+      type: "session.inbox.delivered",
+      data: { sessionID, inboxID: "msg-steer-thinking" },
+    });
+    const res2 = await model.doStream({
+      prompt: [
+        ...turn1Prompt,
+        { role: "assistant", content: [{ type: "text", text: "" }] },
+        { role: "user", content: [{ type: "text", text: "Follow-up after cancel error" }] },
+      ],
+    });
+    const parts2 = await collectStream(res2.stream);
+    const text2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(text2).toContain("turns=2");
+    expect(text2).toContain("Follow-up after cancel error");
+  });
+
+  it("honors optional steerToolGraceMs to cancel a slow tool after the grace period", async () => {
+    const fakeBin = resolve(process.cwd(), "tests/fixtures/fake-agy-bin.mjs");
+    const config = resolveConfig({
+      command: fakeBin,
+      args: [],
+      disableTelemetry: false,
+      idleTimeout: 0,
+      steer: true,
+      steerToolGraceMs: 40,
+    });
+    const client = new AcpClientManager(config);
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => client.dispose());
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+
+    const sessionID = "oc-sess-grace";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const res = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "LONG_TOOL_LOOP" }] }],
+    });
+    const parts: LanguageModelV3StreamPart[] = [];
+    const reader = res.stream.getReader();
+    let steered = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      if (!steered && value.type === "tool-call" && value.toolCallId === "tc-slow-1") {
+        steered = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID,
+            inboxID: "msg-grace-1",
+            item: { type: "user", delivery: "steer" },
+          },
+        });
+      }
+    }
+
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    const finish = parts.find((p) => p.type === "finish");
+    expect(text).toContain("CANCELLED_DURING_TOOL");
+    expect(finish?.type === "finish" && finish.finishReason).toEqual({
+      unified: "stop",
+      raw: "steer_yield",
+    });
+  });
+
+  it("serializes overlapping prompt calls per agy sessionId so rapid cancel+resume never collides", async () => {
+    const { client } = createTestClient("all");
+    const created = await client.newSession({ cwd: process.cwd() });
+    const sid = created.sessionId;
+
+    const ac1 = new AbortController();
+    const p1 = client.prompt(sid, [{ type: "text", text: "LONG_THINKING" }], ac1.signal);
+
+    // Give p1 a moment to start in fake-agy, then abort p1 and IMMEDIATELY enqueue p2
+    await new Promise((r) => setTimeout(r, 40));
+    ac1.abort();
+    const p2 = client.prompt(sid, [{ type: "text", text: "After abort" }]);
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.stopReason).toBe("cancelled");
+    expect(r2.stopReason).toBe("end_turn");
   });
 });

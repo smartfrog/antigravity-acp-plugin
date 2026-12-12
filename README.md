@@ -9,6 +9,8 @@
   - **Round-trip switch** (Antigravity → Model X → Antigravity): resumes the existing `agy` session (`session/resume`) and injects **only the delta** of intermediate turns (or automatically falls back to `handoff-new` via `systemPrompt.append` if the delta exceeds the inline limit).
   - **Consecutive turns on Antigravity**: zero overhead — only the new message is sent.
   - **Revert / Edit / Compaction**: automatic divergence detection and clean rebuild.
+  - **Cross-provider handoff compatibility**: automatically folds Antigravity's provider-executed tool history into plain assistant text when switching to external providers (`google-interactions`, `gemini`, `anthropic-messages`, `openai-chat`, `bedrock-converse`, etc.).
+- **Cooperative mid-turn steering (`steer` vs `queue`)**: observes OpenCode's `session.inbox.*` events and cleanly yields at the next tool boundary whenever a `delivery: "steer"` item arrives (user steering prompts, completed subagent/shell `<background-result>` notices, compaction, or moves) without killing in-flight tools, resuming the same warm `agy` session with its prompt cache intact. `delivery: "queue"` items wait for `end_turn`, matching native OpenCode behavior.
 - **All `agy` models exposed by default** (`models: "all"`, configurable to `"gemini"`) under the `antigravity/*` provider, with thinking levels (`low`, `medium`, `high`, `xhigh`) as OpenCode variants.
 - **Local HTTP MCP bridge** (`127.0.0.1` + ephemeral bearer token) exposing your non-redundant OpenCode tools/plugins/MCP servers to `agy`, without an extra Node.js subprocess (compatible with Node 22+ / 24+ / Bun).
 - **Native OpenCode permissions**: `session/request_permission` requests from `agy` are routed to `context.permission.assert`.
@@ -52,6 +54,8 @@ npm run build
 | `excludeTools` | `[]` | Glob patterns of tools to exclude from the MCP bridge |
 | `systemPromptAppend` | `true` | Note appended to the `agy` system prompt (`string` or `false`) |
 | `disableTelemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |
+| `steer` | `true` | Cooperatively yield at tool boundaries when OpenCode enqueues `delivery: "steer"` inbox items mid-turn (preserving `delivery: "queue"` until `end_turn`) |
+| `steerToolGraceMs` | `0` | Optional grace timeout (ms or duration string like `"15s"`) before cancelling a running tool on steer (`0` waits for tool completion, matching native OpenCode) |
 
 ## Development & Tests
 

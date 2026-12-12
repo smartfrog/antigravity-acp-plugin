@@ -12,6 +12,7 @@ import {
 import { PLUGIN_ID, PROVIDER_ID, resolveConfig } from "./config.js";
 import { sanitizeMessagesForExternalProvider } from "./context/sanitize-external.js";
 import { TempAttachmentStore } from "./context/serializer.js";
+import { SteerCoordinator, type SteerInboxEvent } from "./context/steer.js";
 import type { SyncedSessionState } from "./context/sync.js";
 import { filterBridgedTools, HttpMcpBridge } from "./mcp/bridge.js";
 import {
@@ -92,6 +93,16 @@ export const antigravityAcpPlugin = Plugin.define({
     const tempStore = new TempAttachmentStore();
     const mcpBridge = new HttpMcpBridge();
     const stateStore = createStorageBackedSessionStore(context);
+    const steerCoordinator = config.steer ? new SteerCoordinator() : undefined;
+
+    if (steerCoordinator) {
+      steerCoordinator.attachEventStream(({ types, signal }) =>
+        context.event.subscribe({
+          types: [...types],
+          signal,
+        }) as AsyncIterable<SteerInboxEvent>,
+      );
+    }
 
     // Tracks per-session metadata captured from `session.hook("context")` right before `doStream`.
     const sessionContextCache = new Map<string, CachedContextInfo>();
@@ -289,6 +300,7 @@ export const antigravityAcpPlugin = Plugin.define({
             }
             return undefined;
           },
+          steerCoordinator,
           onTurnStart: (meta) => {
             activeTurnPermissionCtx = {
               sessionID: meta.sessionID as never,
@@ -305,6 +317,7 @@ export const antigravityAcpPlugin = Plugin.define({
 
     // Cleanup on OpenCode shutdown
     return async () => {
+      await steerCoordinator?.dispose();
       await acpClient.dispose();
       await mcpBridge.dispose();
       tempStore.cleanup();

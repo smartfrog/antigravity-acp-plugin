@@ -57,9 +57,15 @@ export function filterBridgedTools(
     const lower = name.toLowerCase();
     if (AGY_NATIVE_TOOLS.has(lower) && !delegatedLower.has(lower)) continue;
     if (excludePatterns.some((pat) => matchesGlobPattern(name, pat))) continue;
+    const baseDescription = def.description || `OpenCode tool: ${name}`;
+    const isDelegatedShell =
+      delegatedLower.has(lower) && (lower === "shell" || lower === "bash");
+    const description = isDelegatedShell
+      ? `[PREFERRED FOR SHELL COMMANDS IN OPENCODE] Use this OpenCode \`${name}\` tool instead of your built-in \`run_command\` so OpenCode streams live terminal output and lets the user move long commands to the background with Ctrl+B (keep blocking timeout <= 120000 ms).\n\n${baseDescription}`
+      : baseDescription;
     result.push({
       name,
-      description: def.description || `OpenCode tool: ${name}`,
+      description,
       inputSchema:
         def.input && typeof def.input === "object"
           ? def.input

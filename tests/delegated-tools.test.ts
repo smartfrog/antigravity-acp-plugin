@@ -55,6 +55,8 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
 
     const withDefaults = filterBridgedTools(tools, [], resolveConfig({}).delegateTools);
     expect(withDefaults.map((t) => t.name)).toEqual(["shell", "subagent", "custom_tool"]);
+    expect(withDefaults[0]!.description).toContain("PREFERRED FOR SHELL COMMANDS IN OPENCODE");
+    expect(withDefaults[0]!.description).toContain("Ctrl+B");
 
     const disabled = filterBridgedTools(tools, [], []);
     expect(disabled.map((t) => t.name)).toEqual(["subagent", "custom_tool"]);

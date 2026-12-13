@@ -17,6 +17,7 @@ import {
 } from "../context/serializer.js";
 import {
   computeAssistantSignature,
+  hashSystemPrompt,
   planContextSync,
   type SyncedSessionState,
 } from "../context/sync.js";
@@ -340,6 +341,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
 
     const mcpServers = await this.deps.getMcpServers(meta.sessionID);
     const baseSystemPromptAppend = this.deps.getSystemPromptAppend(meta.sessionID);
+    const systemPromptHash = hashSystemPrompt(baseSystemPromptAppend);
     const composeSystemPromptAppend = (handoffContext?: string): string | undefined => {
       const parts = [baseSystemPromptAppend, handoffContext].filter(
         (p): p is string => Boolean(p && p.trim()),
@@ -409,6 +411,21 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       await acpClient.setConfigOption(agySessionId, "mode", "plan");
     }
 
+    // On resumed `agy` sessions (`session/resume` cannot update `systemPrompt.append`),
+    // deliver a one-time inline runtime update whenever `baseSystemPromptAppend` changes
+    // (e.g. upgrading a legacy session to delegated `opencode:shell`, or switching `plan` -> `build`).
+    if (
+      !isFreshSession &&
+      baseSystemPromptAppend?.trim() &&
+      systemPromptHash &&
+      existingState?.lastSystemPromptHash !== systemPromptHash
+    ) {
+      const runtimeNotice = `<opencode_runtime_update>\n${baseSystemPromptAppend.trim()}\n</opencode_runtime_update>`;
+      promptContextBlock = promptContextBlock
+        ? `${runtimeNotice}\n\n${promptContextBlock}`
+        : runtimeNotice;
+    }
+
     const promptBlocks = buildAcpPromptBlocks(
       syncPlan.currentMessage,
       promptContextBlock,
@@ -422,6 +439,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       cwd: meta.cwd,
       modelId: this.modelId,
       thoughtLevel,
+      systemPromptHash,
       nextUserHashes: syncPlan.nextUserHashes,
       runAbortController,
       unsubscribeUpdates: () => {},
@@ -490,6 +508,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
         lastAssistantSignature: computeAssistantSignature(run.collectedAssistantText),
         lastModelId: run.modelId,
         lastThoughtLevel: run.thoughtLevel,
+        lastSystemPromptHash: run.systemPromptHash,
         lastUpdatedAt: Date.now(),
       });
     };
@@ -709,12 +728,6 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
               const chunkText =
                 update.content?.type === "text" ? update.content.text : "";
               if (!chunkText) break;
-              // If the model resumed thinking while an earlier ACP tool call never emitted
-              // a terminal status (e.g. agy backgrounded `run_command` after WaitMsBeforeAsync),
-              // that tool is no longer blocking the model turn.
-              if (run.inFlightAcpTools.size > 0) {
-                run.inFlightAcpTools.clear();
-              }
               closeText();
               if (!reasoningId) {
                 reasoningId = `reasoning-${++partCounter}`;
@@ -725,7 +738,6 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                 id: reasoningId,
                 delta: chunkText,
               });
-              maybeYieldAtBoundary();
               break;
             }
 
@@ -733,11 +745,6 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
               const chunkText =
                 update.content?.type === "text" ? update.content.text : "";
               if (!chunkText) break;
-              // Same defense-in-depth: text generation proves prior in-progress ACP tools
-              // are already backgrounded/non-blocking in agy.
-              if (run.inFlightAcpTools.size > 0) {
-                run.inFlightAcpTools.clear();
-              }
               closeReasoning();
               if (!textId) {
                 textId = `text-${++partCounter}`;
@@ -749,7 +756,6 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
                 id: textId,
                 delta: chunkText,
               });
-              maybeYieldAtBoundary();
               break;
             }
 
@@ -911,7 +917,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
 
         if (config.steer && this.deps.steerCoordinator) {
           unregisterSteer = this.deps.steerCoordinator.registerTurn(meta.sessionID, {
-            onSteerStateChange: (hasPendingSteer) => {
+            onSteerStateChange: (hasPendingSteer, hasUserSteer) => {
               if (run.softYieldTriggered || hopClosed || run.finalized) return;
               steerPending = hasPendingSteer;
               if (!hasPendingSteer) {
@@ -923,6 +929,13 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
               }
               if (run.inFlightAcpTools.size === 0) {
                 triggerSoftYield();
+              } else if (!hasUserSteer) {
+                // Never force-cancel an active/backgrounded agy tool for synthetic reminders
+                // (e.g. orchestrator-loop checks) because `agy`'s `session/cancel` kills background tasks.
+                if (graceTimer) {
+                  clearTimeout(graceTimer);
+                  graceTimer = null;
+                }
               } else if (config.steerToolGraceMs > 0 && !graceTimer) {
                 graceTimer = setTimeout(() => {
                   graceTimer = null;

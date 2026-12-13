@@ -35,7 +35,8 @@ function buildDefaultToolsPrompt(delegatedShellTool?: string): string {
       "You are running inside OpenCode via ACP.",
       "Additional tools from OpenCode are attached under the `opencode` MCP server.",
       "Prefer your own built-in tools for reading, editing, searching files, and web lookups.",
-      `For running shell commands, prefer the \`${delegatedShellTool}\` tool on the \`opencode\` MCP server instead of your built-in \`run_command\` so OpenCode can stream live terminal output, enforce native shell permissions, and let the user move long commands to the background with Ctrl+B (keep blocking \`timeout\` <= 120000 ms).`,
+      `For running shell commands, ALWAYS use the \`${delegatedShellTool}\` tool on the \`opencode\` MCP server (read its schema once and invoke it via \`call_mcp_tool\`) instead of your built-in \`run_command\`.`,
+      "This lets OpenCode stream live terminal output, enforce native shell permissions, let the user move long commands to the background with Ctrl+B, and lets you pass `background: true` for long downloads/builds/benchmarks so your turn ends cleanly without blocking the user (keep blocking `timeout` <= 120000 ms).",
       "Use the other `opencode` MCP tools for OpenCode-specific capabilities you do not natively have.",
     ].join(" ");
   }

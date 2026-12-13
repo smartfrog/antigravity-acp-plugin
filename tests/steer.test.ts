@@ -239,4 +239,61 @@ describe("SteerCoordinator", () => {
     const malformed = resolveConfig({ steerToolGraceMs: "not-a-duration" });
     expect(malformed.steerToolGraceMs).toBe(0);
   });
+
+  it("distinguishes user steer from synthetic steer and preserves item type across delivery changes", () => {
+    vi.useFakeTimers();
+    const coord = createCoordinator(20);
+    const changes: Array<{ pending: boolean; user: boolean }> = [];
+
+    const unregister = coord.registerTurn("s-types", {
+      onSteerStateChange: (pending, hasUserSteer) =>
+        changes.push({ pending, user: hasUserSteer }),
+    });
+
+    // Synthetic orchestrator reminder arrives first -> pending=true, user=false
+    coord.handleEvent({
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID: "s-types",
+        inboxID: "syn-loop-1",
+        item: { type: "synthetic", delivery: "steer" },
+      },
+    });
+    vi.advanceTimersByTime(20);
+    expect(changes).toEqual([{ pending: true, user: false }]);
+    expect(coord.hasPendingUserSteer("s-types")).toBe(false);
+
+    // User queued message is later promoted to steer -> re-notifies with user=true
+    coord.handleEvent({
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID: "s-types",
+        inboxID: "u-promoted",
+        item: { type: "user", delivery: "queue" },
+      },
+    });
+    coord.handleEvent({
+      type: "session.inbox.delivery.changed",
+      data: { sessionID: "s-types", inboxID: "u-promoted", delivery: "steer" },
+    });
+    vi.advanceTimersByTime(20);
+    expect(changes).toEqual([
+      { pending: true, user: false },
+      { pending: true, user: true },
+    ]);
+    expect(coord.hasPendingUserSteer("s-types")).toBe(true);
+
+    // Cancelling the user item drops user back to false while synthetic remains pending
+    coord.handleEvent({
+      type: "session.inbox.cancelled",
+      data: { sessionID: "s-types", inboxID: "u-promoted" },
+    });
+    expect(changes).toEqual([
+      { pending: true, user: false },
+      { pending: true, user: true },
+      { pending: true, user: false },
+    ]);
+
+    unregister();
+  });
 });

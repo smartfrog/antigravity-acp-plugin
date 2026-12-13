@@ -36,6 +36,7 @@ export interface ActiveDelegatedRun {
   readonly cwd: string;
   readonly modelId: string;
   readonly thoughtLevel?: string;
+  readonly systemPromptHash?: string;
   nextUserHashes: readonly string[];
 
   readonly runAbortController: AbortController;

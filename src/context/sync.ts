@@ -11,7 +11,20 @@ export interface SyncedSessionState {
   readonly lastAssistantSignature?: string;
   readonly lastModelId?: string;
   readonly lastThoughtLevel?: string;
+  /** Hash of the last `systemPromptAppend` delivered to `agy` (so resumed sessions get runtime updates once) */
+  readonly lastSystemPromptHash?: string;
   readonly lastUpdatedAt: number;
+}
+
+/**
+ * Computes a short deterministic hash of `systemPromptAppend` so resumed `agy` sessions
+ * can receive a one-time inline notice whenever the runtime tool directive changes
+ * (e.g. upgrading a legacy resumed session to delegated `opencode:shell`, or switching `plan` -> `build`).
+ */
+export function hashSystemPrompt(text?: string): string | undefined {
+  const trimmed = text?.trim();
+  if (!trimmed) return undefined;
+  return createHash("sha256").update(trimmed).digest("hex").slice(0, 16);
 }
 
 export type SyncDecision =

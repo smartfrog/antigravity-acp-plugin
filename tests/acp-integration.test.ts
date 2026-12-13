@@ -936,11 +936,23 @@ describe("ACP Integration (fake-agy stdio)", () => {
     expect(delegatedCoordinator.hasActiveRun(sessionID)).toBe(false);
   });
 
-  it("unblocks inFlightAcpTools when agy resumes text output after backgrounding a native run_command (Reprise FITQ regression)", async () => {
-    const { client, config } = createTestClient("all");
+  it("does NOT kill an agy backgrounded run_command on synthetic or default steer (avoiding agy kill_background_tasks=true)", async () => {
+    const fakeBin = resolve(process.cwd(), "tests/fixtures/fake-agy-bin.mjs");
+    const config = resolveConfig({
+      command: fakeBin,
+      args: [],
+      models: "all",
+      idleTimeout: 0,
+      disableTelemetry: false,
+      steer: true,
+      // Even with a short user grace timeout configured, synthetic reminders must NEVER cancel a running tool.
+      steerToolGraceMs: 50,
+    });
+    const client = new AcpClientManager(config);
     const stateStore = createMemoryStore();
     const tempStore = new TempAttachmentStore();
     const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => client.dispose());
     disposables.push(() => tempStore.cleanup());
     disposables.push(() => steerCoordinator.dispose());
 
@@ -968,25 +980,96 @@ describe("ACP Integration (fake-agy stdio)", () => {
       const { value, done } = await reader.read();
       if (done) break;
       parts.push(value);
-      // Inject steer AFTER agy already started speaking while tc-bg-download stayed in_progress
+      // Synthetic periodic check (like orchestrator-loop) arrives after agy emitted text while
+      // tc-bg-download is still running as an agy background task.
       if (!steered && value.type === "text-delta") {
         steered = true;
         steerCoordinator.handleEvent({
           type: "session.inbox.enqueued",
           data: {
             sessionID,
-            inboxID: "msg-steer-after-bg",
-            item: { type: "user", delivery: "steer" },
+            inboxID: "msg-orch-loop-1",
+            item: { type: "synthetic", delivery: "steer" },
           },
         });
       }
     }
 
     expect(steered).toBe(true);
-    const finish = parts.find((p) => p.type === "finish");
-    expect(finish?.type === "finish" && finish.finishReason).toEqual({
-      unified: "stop",
-      raw: "steer_yield",
+    // The backgrounded tool must have been allowed to complete without being killed mid-flight!
+    const completedResult = parts.find(
+      (p) => p.type === "tool-result" && p.toolCallId === "tc-bg-download",
+    );
+    expect(completedResult?.type === "tool-result" && completedResult.result).toContain(
+      "Download finished",
+    );
+  });
+
+  it("injects a one-time <opencode_runtime_update> on session/resume when systemPromptAppend changes", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    disposables.push(() => tempStore.cleanup());
+
+    const sessionID = "oc-sess-resume-prompt-update";
+    let currentPromptAppend = "Legacy prompt: use built-in run_command.";
+
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => currentPromptAppend,
     });
+
+    // Turn 1: fresh session receives legacy prompt via session/new systemPrompt.append
+    const p1: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Turn one" }] },
+    ];
+    const r1 = await model.doStream({ prompt: p1 });
+    const parts1 = await collectStream(r1.stream);
+    const t1 = parts1
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t1).toContain("turns=1");
+    expect(t1).not.toContain("<opencode_runtime_update>");
+
+    // Simulate plugin upgrade / plan->build transition changing baseSystemPromptAppend
+    currentPromptAppend = "Updated prompt: ALWAYS use opencode shell via call_mcp_tool.";
+
+    // Turn 2: resumed session sees one-time <opencode_runtime_update>
+    const p2: LanguageModelV3Prompt = [
+      ...p1,
+      { role: "assistant", content: [{ type: "text", text: t1 }] },
+      { role: "user", content: [{ type: "text", text: "Turn two" }] },
+    ];
+    const r2 = await model.doStream({ prompt: p2 });
+    const parts2 = await collectStream(r2.stream);
+    const t2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t2).toContain("turns=2");
+    expect(t2).toContain("<opencode_runtime_update>");
+    expect(t2).toContain("ALWAYS use opencode shell via call_mcp_tool.");
+
+    // Turn 3: same systemPromptAppend -> no repeated runtime update!
+    const p3: LanguageModelV3Prompt = [
+      ...p2,
+      { role: "assistant", content: [{ type: "text", text: t2 }] },
+      { role: "user", content: [{ type: "text", text: "Turn three" }] },
+    ];
+    const r3 = await model.doStream({ prompt: p3 });
+    const parts3 = await collectStream(r3.stream);
+    const t3 = parts3
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t3).toContain("turns=3");
+    expect(t3).not.toContain("<opencode_runtime_update>");
   });
 });

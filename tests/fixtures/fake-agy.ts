@@ -376,7 +376,21 @@ rl.on("line", (line) => {
                 },
               });
             }
-            const wasCancelled = await waitAbortable(2000);
+            const wasCancelled = await waitAbortable(250);
+            if (!wasCancelled) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "tc-bg-download",
+                    status: "completed",
+                    content: [{ type: "content", content: { type: "text", text: "Download finished" } }],
+                  },
+                },
+              });
+            }
             send({
               id: msg.id,
               result: {

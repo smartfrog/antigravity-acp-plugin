@@ -34,9 +34,10 @@ export interface SteerInboxEvent {
 export interface ActiveTurnSteerHandle {
   /**
    * Notifies an active Antigravity turn whether at least one undelivered `delivery: "steer"`
-   * inbox item is waiting for the session.
+   * inbox item is waiting for the session, and whether at least one of those items is a
+   * user-authored prompt (`type === "user"`).
    */
-  readonly onSteerStateChange: (hasPendingSteer: boolean) => void;
+  readonly onSteerStateChange: (hasPendingSteer: boolean, hasUserSteer: boolean) => void;
 }
 
 export interface SteerCoordinatorOptions {
@@ -64,6 +65,7 @@ export type EventStreamSubscribe = (options: {
 interface ActiveTurnEntry {
   readonly handle: ActiveTurnSteerHandle;
   notifiedPending: boolean;
+  notifiedUserSteer: boolean;
   debounceTimer: NodeJS.Timeout | null;
 }
 
@@ -87,7 +89,8 @@ export class SteerCoordinator {
   private readonly reconnectMaxMs: number;
   private readonly onSessionInterrupted?: (sessionID: string) => void;
 
-  private readonly pendingSteerBySession = new Map<string, Set<string>>();
+  private readonly pendingSteerBySession = new Map<string, Map<string, string>>();
+  private readonly itemTypeByInboxId = new Map<string, string>();
   private readonly activeTurns = new Map<string, ActiveTurnEntry>();
 
   private abortController: AbortController | null = null;
@@ -127,6 +130,7 @@ export class SteerCoordinator {
         // Clear cached pending IDs across SSE disconnects so we never hold stale IDs
         // whose `delivered`/`cancelled` events were missed while disconnected.
         this.pendingSteerBySession.clear();
+        this.itemTypeByInboxId.clear();
       }
       try {
         const iterable = subscribe({
@@ -162,11 +166,13 @@ export class SteerCoordinator {
       case "session.inbox.enqueued": {
         const inboxID = data?.inboxID;
         const delivery = data?.item?.delivery;
+        const itemType = typeof data?.item?.type === "string" ? data.item.type : "unknown";
         if (typeof inboxID !== "string" || !inboxID) return;
+        this.itemTypeByInboxId.set(inboxID, itemType);
         if (delivery === "steer") {
-          this.addPendingSteer(sessionID, inboxID);
+          this.addPendingSteer(sessionID, inboxID, itemType);
         } else if (delivery === "queue") {
-          this.removePendingSteer(sessionID, inboxID);
+          this.removePendingSteer(sessionID, inboxID, false);
         }
         break;
       }
@@ -176,9 +182,10 @@ export class SteerCoordinator {
         const delivery = data?.delivery;
         if (typeof inboxID !== "string" || !inboxID) return;
         if (delivery === "steer") {
-          this.addPendingSteer(sessionID, inboxID);
+          const itemType = this.itemTypeByInboxId.get(inboxID) ?? "user";
+          this.addPendingSteer(sessionID, inboxID, itemType);
         } else if (delivery === "queue") {
-          this.removePendingSteer(sessionID, inboxID);
+          this.removePendingSteer(sessionID, inboxID, false);
         }
         break;
       }
@@ -187,7 +194,7 @@ export class SteerCoordinator {
       case "session.inbox.cancelled": {
         const inboxID = data?.inboxID;
         if (typeof inboxID !== "string" || !inboxID) return;
-        this.removePendingSteer(sessionID, inboxID);
+        this.removePendingSteer(sessionID, inboxID, true);
         break;
       }
 
@@ -196,7 +203,13 @@ export class SteerCoordinator {
         // durable event sequence, the starting prompt's `session.inbox.delivered` has already
         // been processed, so any remaining steer ID is genuinely waiting for this turn).
         const entry = this.activeTurns.get(sessionID);
-        if (entry && this.hasPendingSteer(sessionID) && !entry.notifiedPending && !entry.debounceTimer) {
+        if (
+          entry &&
+          this.hasPendingSteer(sessionID) &&
+          (!entry.notifiedPending ||
+            (this.hasPendingUserSteer(sessionID) && !entry.notifiedUserSteer)) &&
+          !entry.debounceTimer
+        ) {
           this.scheduleNotifyPending(sessionID, entry);
         }
         break;
@@ -229,6 +242,7 @@ export class SteerCoordinator {
     const entry: ActiveTurnEntry = {
       handle,
       notifiedPending: false,
+      notifiedUserSteer: false,
       debounceTimer: null,
     };
     this.activeTurns.set(sessionID, entry);
@@ -250,32 +264,58 @@ export class SteerCoordinator {
   }
 
   hasPendingSteer(sessionID: string): boolean {
-    const set = this.pendingSteerBySession.get(sessionID);
-    return set !== undefined && set.size > 0;
+    const map = this.pendingSteerBySession.get(sessionID);
+    return map !== undefined && map.size > 0;
   }
 
-  private addPendingSteer(sessionID: string, inboxID: string): void {
-    let set = this.pendingSteerBySession.get(sessionID);
-    if (!set) {
-      set = new Set();
-      this.pendingSteerBySession.set(sessionID, set);
+  hasPendingUserSteer(sessionID: string): boolean {
+    const map = this.pendingSteerBySession.get(sessionID);
+    if (!map) return false;
+    for (const itemType of map.values()) {
+      if (itemType === "user") return true;
     }
-    set.add(inboxID);
+    return false;
+  }
+
+  private addPendingSteer(sessionID: string, inboxID: string, itemType: string): void {
+    let map = this.pendingSteerBySession.get(sessionID);
+    if (!map) {
+      map = new Map();
+      this.pendingSteerBySession.set(sessionID, map);
+    }
+    map.set(inboxID, itemType);
 
     const entry = this.activeTurns.get(sessionID);
-    if (!entry || entry.notifiedPending) return;
+    if (!entry) return;
+    const nowHasUserSteer = this.hasPendingUserSteer(sessionID);
+    if (entry.notifiedPending && (!nowHasUserSteer || entry.notifiedUserSteer)) return;
     this.scheduleNotifyPending(sessionID, entry);
   }
 
-  private removePendingSteer(sessionID: string, inboxID: string): void {
-    const set = this.pendingSteerBySession.get(sessionID);
-    if (!set) return;
-    set.delete(inboxID);
-    if (set.size > 0) return;
+  private removePendingSteer(sessionID: string, inboxID: string, forgetType: boolean): void {
+    if (forgetType) {
+      this.itemTypeByInboxId.delete(inboxID);
+    }
+    const map = this.pendingSteerBySession.get(sessionID);
+    if (!map) return;
+    map.delete(inboxID);
+
+    const entry = this.activeTurns.get(sessionID);
+    if (map.size > 0) {
+      const stillHasUserSteer = this.hasPendingUserSteer(sessionID);
+      if (entry && entry.notifiedPending && entry.notifiedUserSteer && !stillHasUserSteer) {
+        entry.notifiedUserSteer = false;
+        try {
+          entry.handle.onSteerStateChange(true, false);
+        } catch {
+          // Isolate callback errors.
+        }
+      }
+      return;
+    }
 
     this.pendingSteerBySession.delete(sessionID);
 
-    const entry = this.activeTurns.get(sessionID);
     if (!entry) return;
     if (entry.debounceTimer) {
       clearTimeout(entry.debounceTimer);
@@ -283,8 +323,9 @@ export class SteerCoordinator {
     }
     if (entry.notifiedPending) {
       entry.notifiedPending = false;
+      entry.notifiedUserSteer = false;
       try {
-        entry.handle.onSteerStateChange(false);
+        entry.handle.onSteerStateChange(false, false);
       } catch {
         // Isolate callback errors.
       }
@@ -302,10 +343,12 @@ export class SteerCoordinator {
       if (this.disposed) return;
       if (this.activeTurns.get(sessionID) !== entry) return;
       if (!this.hasPendingSteer(sessionID)) return;
-      if (entry.notifiedPending) return;
+      const hasUserSteer = this.hasPendingUserSteer(sessionID);
+      if (entry.notifiedPending && entry.notifiedUserSteer === hasUserSteer) return;
       entry.notifiedPending = true;
+      entry.notifiedUserSteer = hasUserSteer;
       try {
-        entry.handle.onSteerStateChange(true);
+        entry.handle.onSteerStateChange(true, hasUserSteer);
       } catch {
         // Isolate callback errors.
       }
@@ -330,6 +373,7 @@ export class SteerCoordinator {
     }
     this.activeTurns.clear();
     this.pendingSteerBySession.clear();
+    this.itemTypeByInboxId.clear();
 
     if (this.abortController) {
       this.abortController.abort();

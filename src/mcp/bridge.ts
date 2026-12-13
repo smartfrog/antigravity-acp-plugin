@@ -43,15 +43,19 @@ export function matchesGlobPattern(name: string, pattern: string): boolean {
 
 /**
  * Filters OpenCode session tools to remove `agy`'s native tools and any user-configured exclusions.
+ * Tools explicitly listed in `delegateTools` (e.g. `shell`, `subagent`) are kept even if present
+ * in `AGY_NATIVE_TOOLS` so OpenCode can execute them natively (enabling live streaming and Ctrl+B).
  */
 export function filterBridgedTools(
   tools: Record<string, { description: string; input: Record<string, unknown> }>,
   excludePatterns: readonly string[],
+  delegateTools: readonly string[] = [],
 ): BridgedToolDefinition[] {
+  const delegatedLower = new Set(delegateTools.map((t) => t.toLowerCase()));
   const result: BridgedToolDefinition[] = [];
   for (const [name, def] of Object.entries(tools)) {
     const lower = name.toLowerCase();
-    if (AGY_NATIVE_TOOLS.has(lower)) continue;
+    if (AGY_NATIVE_TOOLS.has(lower) && !delegatedLower.has(lower)) continue;
     if (excludePatterns.some((pat) => matchesGlobPattern(name, pat))) continue;
     result.push({
       name,
@@ -72,25 +76,49 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
+interface SessionToolBinding {
+  readonly tools: BridgedToolDefinition[];
+  readonly executor: BridgedToolExecutor;
+}
+
+const DEFAULT_BINDING_KEY = "__default__";
+
 /**
  * Lightweight local Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.
- * Exposes OpenCode's non-native tools to `agy acp` using `mcpCapabilities.http: true`
+ * Exposes OpenCode's tools to `agy acp` using `mcpCapabilities.http: true`
  * without spawning any child Node.js process.
+ *
+ * Supports per-session routing via `/mcp/:sessionID` so concurrent OpenCode sessions
+ * (e.g. main session + subagents or multiple tabs) never overwrite each other's tool list
+ * or executor context.
  */
 export class HttpMcpBridge {
   private server: Server | null = null;
   private port = 0;
   private readonly token = randomBytes(24).toString("hex");
-  private tools: BridgedToolDefinition[] = [];
-  private executor: BridgedToolExecutor | null = null;
+  private readonly bindings = new Map<string, SessionToolBinding>();
 
-  updateTools(tools: BridgedToolDefinition[], executor: BridgedToolExecutor): void {
-    this.tools = tools;
-    this.executor = executor;
+  updateTools(
+    tools: BridgedToolDefinition[],
+    executor: BridgedToolExecutor,
+    sessionID?: string,
+  ): void {
+    const binding: SessionToolBinding = { tools, executor };
+    this.bindings.set(DEFAULT_BINDING_KEY, binding);
+    if (sessionID) {
+      this.bindings.set(sessionID, binding);
+    }
+  }
+
+  removeSession(sessionID: string): void {
+    this.bindings.delete(sessionID);
   }
 
   get hasTools(): boolean {
-    return this.tools.length > 0;
+    for (const b of this.bindings.values()) {
+      if (b.tools.length > 0) return true;
+    }
+    return false;
   }
 
   async ensureStarted(): Promise<void> {
@@ -115,14 +143,37 @@ export class HttpMcpBridge {
     });
   }
 
-  toAcpMcpServer(): McpServer | null {
-    if (!this.server || this.port === 0 || this.tools.length === 0) return null;
+  toAcpMcpServer(sessionID?: string): McpServer | null {
+    const binding =
+      (sessionID ? this.bindings.get(sessionID) : undefined) ??
+      this.bindings.get(DEFAULT_BINDING_KEY);
+    if (!this.server || this.port === 0 || !binding || binding.tools.length === 0) return null;
+    const path = sessionID ? `/mcp/${encodeURIComponent(sessionID)}` : "/mcp";
     return {
       type: "http",
       name: "opencode",
-      url: `http://127.0.0.1:${this.port}/mcp`,
+      url: `http://127.0.0.1:${this.port}${path}`,
       headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
     };
+  }
+
+  private resolveBinding(urlPath: string | undefined): SessionToolBinding | undefined {
+    if (urlPath) {
+      const clean = urlPath.split("?")[0] ?? "";
+      if (clean.startsWith("/mcp/")) {
+        const rawId = clean.slice("/mcp/".length);
+        if (rawId) {
+          try {
+            const decoded = decodeURIComponent(rawId);
+            const match = this.bindings.get(decoded);
+            if (match) return match;
+          } catch {
+            // Fall through to default binding.
+          }
+        }
+      }
+    }
+    return this.bindings.get(DEFAULT_BINDING_KEY);
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -162,24 +213,40 @@ export class HttpMcpBridge {
       return;
     }
 
+    const binding = this.resolveBinding(req.url);
+    const reqAbort = new AbortController();
+    res.once("close", () => {
+      if (!res.writableEnded) {
+        reqAbort.abort();
+      }
+    });
+
     try {
-      const result = await this.dispatchRpc(rpc);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+      const result = await this.dispatchRpc(rpc, binding, reqAbort.signal);
+      if (!res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
+      }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: rpc.id,
-          error: { code: -32603, message },
-        }),
-      );
+      if (!res.writableEnded) {
+        const message = error instanceof Error ? error.message : String(error);
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            error: { code: -32603, message },
+          }),
+        );
+      }
     }
   }
 
-  private async dispatchRpc(rpc: JsonRpcRequest): Promise<unknown> {
+  private async dispatchRpc(
+    rpc: JsonRpcRequest,
+    binding: SessionToolBinding | undefined,
+    reqSignal: AbortSignal,
+  ): Promise<unknown> {
     switch (rpc.method) {
       case "initialize":
         return {
@@ -193,7 +260,7 @@ export class HttpMcpBridge {
 
       case "tools/list":
         return {
-          tools: this.tools.map((t) => ({
+          tools: (binding?.tools ?? []).map((t) => ({
             name: t.name,
             description: t.description,
             inputSchema: t.inputSchema,
@@ -207,7 +274,7 @@ export class HttpMcpBridge {
             ? (rpc.params.arguments as Record<string, unknown>)
             : {};
 
-        if (!this.executor) {
+        if (!binding?.executor) {
           return {
             content: [{ type: "text", text: `Tool executor unavailable for "${name}".` }],
             isError: true,
@@ -215,10 +282,12 @@ export class HttpMcpBridge {
         }
 
         const controller = new AbortController();
+        const onReqAbort = () => controller.abort();
+        reqSignal.addEventListener("abort", onReqAbort, { once: true });
         const timeout = setTimeout(() => controller.abort(), 165_000); // Under agy's 3-minute MCP limit
         timeout.unref?.();
         try {
-          const outcome = await this.executor(name, args, controller.signal);
+          const outcome = await binding.executor(name, args, controller.signal);
           return {
             content: [{ type: "text", text: outcome.content }],
             isError: Boolean(outcome.isError),
@@ -231,6 +300,7 @@ export class HttpMcpBridge {
           };
         } finally {
           clearTimeout(timeout);
+          reqSignal.removeEventListener("abort", onReqAbort);
         }
       }
 
@@ -240,6 +310,7 @@ export class HttpMcpBridge {
   }
 
   async dispose(): Promise<void> {
+    this.bindings.clear();
     const server = this.server;
     this.server = null;
     this.port = 0;

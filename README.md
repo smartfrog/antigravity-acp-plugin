@@ -12,7 +12,9 @@
   - **Cross-provider handoff compatibility**: automatically folds Antigravity's provider-executed tool history into plain assistant text when switching to external providers (`google-interactions`, `gemini`, `anthropic-messages`, `openai-chat`, `bedrock-converse`, etc.).
 - **Cooperative mid-turn steering (`steer` vs `queue`)**: observes OpenCode's `session.inbox.*` events and cleanly yields at the next tool boundary whenever a `delivery: "steer"` item arrives (user steering prompts, completed subagent/shell `<background-result>` notices, compaction, or moves) without killing in-flight tools, resuming the same warm `agy` session with its prompt cache intact. `delivery: "queue"` items wait for `end_turn`, matching native OpenCode behavior.
 - **All `agy` models exposed by default** (`models: "all"`, configurable to `"gemini"`) under the `antigravity/*` provider, with thinking levels (`low`, `medium`, `high`, `xhigh`) as OpenCode variants.
-- **Local HTTP MCP bridge** (`127.0.0.1` + ephemeral bearer token) exposing your non-redundant OpenCode tools/plugins/MCP servers to `agy`, without an extra Node.js subprocess (compatible with Node 22+ / 24+ / Bun).
+- **Local HTTP MCP bridge & native OpenCode `Ctrl+B` delegation**:
+  - Exposes your OpenCode tools/plugins/MCP servers to `agy` over a per-session local HTTP MCP server (`127.0.0.1` + ephemeral bearer token, no extra Node.js subprocess).
+  - By default (`delegateTools: ["shell", "bash", "subagent"]`), `shell` and `subagent` calls from `agy` are delegated back to OpenCode's native `SessionRunner` (`providerExecuted: false`), giving you live TUI output streaming, native permissions, **`Ctrl+B` backgrounding**, and automatic `<background-result>` notifications without blocking `agy`'s `session/prompt`.
 - **Native OpenCode permissions**: `session/request_permission` requests from `agy` are routed to `context.permission.assert`.
 
 ## Local Installation in OpenCode v2.5+
@@ -51,6 +53,7 @@ npm run build
 | `handoffMaxTokens` | `400000` | Estimated token budget for context handoff (capped at 60% of the target model's context window) |
 | `handoffMaxChars` | `handoffMaxTokens * 4` | Explicit character limit |
 | `tools` | `true` | Expose non-native OpenCode tools to `agy` via HTTP MCP |
+| `delegateTools` | `["shell", "bash", "subagent"]` | OpenCode tools delegated back to OpenCode's native `SessionRunner` (`providerExecuted: false`) for live output streaming and native `Ctrl+B` backgrounding (`[]` to disable) |
 | `excludeTools` | `[]` | Glob patterns of tools to exclude from the MCP bridge |
 | `systemPromptAppend` | `true` | Note appended to the `agy` system prompt (`string` or `false`) |
 | `disableTelemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |

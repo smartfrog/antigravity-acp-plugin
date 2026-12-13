@@ -5,6 +5,7 @@ import { AcpClientManager } from "../src/acp/client.js";
 import { discoverModelsFromAgy } from "../src/acp/models.js";
 import { resolveConfig } from "../src/config.js";
 import { TempAttachmentStore } from "../src/context/serializer.js";
+import { DelegatedToolCoordinator } from "../src/context/delegated-tools.js";
 import { SteerCoordinator } from "../src/context/steer.js";
 import type { SyncedSessionState } from "../src/context/sync.js";
 import { filterBridgedTools, HttpMcpBridge } from "../src/mcp/bridge.js";
@@ -746,5 +747,246 @@ describe("ACP Integration (fake-agy stdio)", () => {
     const [r1, r2] = await Promise.all([p1, p2]);
     expect(r1.stopReason).toBe("cancelled");
     expect(r2.stopReason).toBe("end_turn");
+  });
+
+  it("delegates opencode:shell to OpenCode (providerExecuted: false), supports Ctrl+B backgrounding, and resumes seamlessly", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const mcpBridge = new HttpMcpBridge();
+    const delegatedCoordinator = new DelegatedToolCoordinator();
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => delegatedCoordinator.dispose());
+    disposables.push(() => mcpBridge.dispose());
+
+    const sessionID = "oc-sess-ctrl-b";
+    mcpBridge.updateTools(
+      [{ name: "shell", description: "OpenCode shell", inputSchema: { type: "object" } }],
+      async (toolName, args, signal) =>
+        delegatedCoordinator.delegateToolCall(sessionID, toolName, args, signal),
+      sessionID,
+    );
+    await mcpBridge.ensureStarted();
+
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      delegatedCoordinator,
+      delegatedBatchMs: 0,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async (sid) => {
+        const srv = mcpBridge.toAcpMcpServer(sid);
+        return srv ? [srv] : [];
+      },
+      getSystemPromptAppend: () => undefined,
+    });
+
+    // Hop 1: agy calls MCP `shell` -> plugin suppresses duplicate ACP notif and yields a client-executed tool-call
+    const hop1Prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "DELEGATE_MCP_SHELL" }] },
+    ];
+    const res1 = await model.doStream({ prompt: hop1Prompt });
+    const parts1 = await collectStream(res1.stream);
+
+    const toolCalls1 = parts1.filter((p) => p.type === "tool-call");
+    const finish1 = parts1.find((p) => p.type === "finish");
+    // Only ONE tool-call emitted (duplicate agy-mcp-dup-1 suppressed!) and providerExecuted === false!
+    expect(toolCalls1).toHaveLength(1);
+    expect(toolCalls1[0]!.toolName).toBe("shell");
+    expect(toolCalls1[0]!.providerExecuted).toBe(false);
+    expect(JSON.parse(toolCalls1[0]!.input)).toEqual({
+      command: "curl -O https://example.com/model.fitq",
+    });
+    expect(finish1?.type === "finish" && finish1.finishReason).toEqual({
+      unified: "tool-calls",
+      raw: "delegated_tool",
+    });
+
+    const delegatedCallId = toolCalls1[0]!.toolCallId;
+
+    // Hop 2: OpenCode runs `shell`, user hits Ctrl+B -> OpenCode sends role="tool" + synthetic background notice
+    const hop2Prompt: LanguageModelV3Prompt = [
+      ...hop1Prompt,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: delegatedCallId,
+            toolName: "shell",
+            input: { command: "curl -O https://example.com/model.fitq" },
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: delegatedCallId,
+            toolName: "shell",
+            output: {
+              type: "text",
+              value: "Command moved to the background (shell ID: sh_fitq_42).",
+            },
+          },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "User requested that active blocking work be moved to the background.",
+          },
+        ],
+      },
+    ];
+    const res2 = await model.doStream({ prompt: hop2Prompt });
+    const parts2 = await collectStream(res2.stream);
+
+    const text2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    const finish2 = parts2.find((p) => p.type === "finish");
+
+    expect(text2).toContain("turns=1");
+    expect(text2).toContain("MCP_RESULT:");
+    expect(text2).toContain("sh_fitq_42");
+    expect(text2).toContain("User requested that active blocking work be moved to the background.");
+    expect(finish2?.type === "finish" && finish2.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    });
+
+    // Turn 2: User immediately chats while sh_fitq_42 runs in OpenCode background -> clean resume on same agy session!
+    const turn2Prompt: LanguageModelV3Prompt = [
+      ...hop2Prompt,
+      { role: "assistant", content: [{ type: "text", text: text2 }] },
+      { role: "user", content: [{ type: "text", text: "List models in /mnt" }] },
+    ];
+    const res3 = await model.doStream({ prompt: turn2Prompt });
+    const parts3 = await collectStream(res3.stream);
+    const text3 = parts3
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+
+    expect(text3).toContain("turns=2");
+    expect(text3).toContain("List models in /mnt");
+    expect(text3).not.toContain("<opencode_intervening_turns>");
+  });
+
+  it("cleans up an orphaned suspended delegated turn if OpenCode starts a fresh prompt instead of returning tool-result", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const mcpBridge = new HttpMcpBridge();
+    const delegatedCoordinator = new DelegatedToolCoordinator();
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => delegatedCoordinator.dispose());
+    disposables.push(() => mcpBridge.dispose());
+
+    const sessionID = "oc-sess-orphan-del";
+    mcpBridge.updateTools(
+      [{ name: "shell", description: "OpenCode shell", inputSchema: { type: "object" } }],
+      async (toolName, args, signal) =>
+        delegatedCoordinator.delegateToolCall(sessionID, toolName, args, signal),
+      sessionID,
+    );
+    await mcpBridge.ensureStarted();
+
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      delegatedCoordinator,
+      delegatedBatchMs: 0,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async (sid) => {
+        const srv = mcpBridge.toAcpMcpServer(sid);
+        return srv ? [srv] : [];
+      },
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const res1 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "DELEGATE_MCP_SHELL" }] }],
+    });
+    const parts1 = await collectStream(res1.stream);
+    expect(parts1.some((p) => p.type === "tool-call" && p.providerExecuted === false)).toBe(true);
+    expect(delegatedCoordinator.hasActiveRun(sessionID)).toBe(true);
+
+    // User hit Esc and sent an unrelated prompt without returning the tool-result
+    const res2 = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "Actually, never mind." }] }],
+    });
+    const parts2 = await collectStream(res2.stream);
+    const text2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(text2).toContain("Actually, never mind.");
+    expect(delegatedCoordinator.hasActiveRun(sessionID)).toBe(false);
+  });
+
+  it("unblocks inFlightAcpTools when agy resumes text output after backgrounding a native run_command (Reprise FITQ regression)", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+
+    const sessionID = "oc-sess-bg-run-cmd";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      getTurnMetadata: () => ({ sessionID, variant: "xhigh", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const res = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "BACKGROUND_RUN_COMMAND" }] }],
+    });
+
+    const parts: LanguageModelV3StreamPart[] = [];
+    const reader = res.stream.getReader();
+    let steered = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      // Inject steer AFTER agy already started speaking while tc-bg-download stayed in_progress
+      if (!steered && value.type === "text-delta") {
+        steered = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID,
+            inboxID: "msg-steer-after-bg",
+            item: { type: "user", delivery: "steer" },
+          },
+        });
+      }
+    }
+
+    expect(steered).toBe(true);
+    const finish = parts.find((p) => p.type === "finish");
+    expect(finish?.type === "finish" && finish.finishReason).toEqual({
+      unified: "stop",
+      raw: "steer_yield",
+    });
   });
 });

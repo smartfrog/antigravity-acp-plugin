@@ -3,7 +3,8 @@ export type InboxEventType =
   | "session.inbox.delivery.changed"
   | "session.inbox.delivered"
   | "session.inbox.cancelled"
-  | "session.step.started";
+  | "session.step.started"
+  | "session.execution.interrupted";
 
 export const STEER_EVENT_TYPES: readonly InboxEventType[] = [
   "session.inbox.enqueued",
@@ -11,6 +12,7 @@ export const STEER_EVENT_TYPES: readonly InboxEventType[] = [
   "session.inbox.delivered",
   "session.inbox.cancelled",
   "session.step.started",
+  "session.execution.interrupted",
 ] as const;
 
 export interface SteerInboxEvent {
@@ -50,6 +52,8 @@ export interface SteerCoordinatorOptions {
   readonly reconnectBaseMs?: number;
   /** Maximum reconnect delay (ms). */
   readonly reconnectMaxMs?: number;
+  /** Optional callback fired when OpenCode reports `session.execution.interrupted` (e.g. Esc during a delegated tool). */
+  readonly onSessionInterrupted?: (sessionID: string) => void;
 }
 
 export type EventStreamSubscribe = (options: {
@@ -81,6 +85,7 @@ export class SteerCoordinator {
   private readonly debounceMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
+  private readonly onSessionInterrupted?: (sessionID: string) => void;
 
   private readonly pendingSteerBySession = new Map<string, Set<string>>();
   private readonly activeTurns = new Map<string, ActiveTurnEntry>();
@@ -96,6 +101,7 @@ export class SteerCoordinator {
       this.reconnectBaseMs,
       options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS,
     );
+    this.onSessionInterrupted = options.onSessionInterrupted;
   }
 
   /**
@@ -192,6 +198,15 @@ export class SteerCoordinator {
         const entry = this.activeTurns.get(sessionID);
         if (entry && this.hasPendingSteer(sessionID) && !entry.notifiedPending && !entry.debounceTimer) {
           this.scheduleNotifyPending(sessionID, entry);
+        }
+        break;
+      }
+
+      case "session.execution.interrupted": {
+        try {
+          this.onSessionInterrupted?.(sessionID);
+        } catch {
+          // Isolate callback errors.
         }
         break;
       }

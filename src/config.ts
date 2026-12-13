@@ -65,6 +65,13 @@ export const PluginConfigSchema = z
     steer: z.boolean().default(true),
     /** Optional grace timeout (ms or duration string like "15s") before cancelling an in-flight tool on steer; 0 = wait for tool completion (matches native OpenCode) */
     steerToolGraceMs: z.union([z.string(), z.number()]).default(0),
+    /**
+     * OpenCode tools delegated back to OpenCode's native SessionRunner (`providerExecuted: false`)
+     * instead of running inside `agy` or synchronously inside the MCP bridge.
+     * Enables live TUI streaming and native `Ctrl+B` backgrounding for `shell` and `subagent`.
+     * Set to `[]` to disable delegation.
+     */
+    delegateTools: z.array(z.string()).default(["shell", "bash", "subagent"]),
   })
   .strict();
 
@@ -84,6 +91,7 @@ export interface PluginConfig {
   readonly disableTelemetry: boolean;
   readonly steer: boolean;
   readonly steerToolGraceMs: number;
+  readonly delegateTools: readonly string[];
 }
 
 export function resolveConfig(raw: unknown): PluginConfig {
@@ -105,5 +113,6 @@ export function resolveConfig(raw: unknown): PluginConfig {
     disableTelemetry: data.disableTelemetry,
     steer: data.steer,
     steerToolGraceMs: parseDurationMs(data.steerToolGraceMs, 0),
+    delegateTools: data.delegateTools.map((t) => t.trim()).filter(Boolean),
   };
 }

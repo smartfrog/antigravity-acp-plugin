@@ -20,9 +20,16 @@ import {
   planContextSync,
   type SyncedSessionState,
 } from "../context/sync.js";
+import {
+  extractDelegatedToolResults,
+  isDelegatedAcpToolNotification,
+  type ActiveDelegatedRun,
+  type DelegatedToolCoordinator,
+} from "../context/delegated-tools.js";
 import type { SteerCoordinator } from "../context/steer.js";
 
 const DEFAULT_CANCEL_YIELD_TIMEOUT_MS = 10_000;
+const DEFAULT_DELEGATED_BATCH_MS = 20;
 
 export interface SessionTurnMetadata {
   readonly sessionID: string;
@@ -48,8 +55,11 @@ export interface AntigravityLanguageModelDeps {
   readonly getMcpServers: (sessionID: string) => Promise<McpServer[]>;
   readonly getSystemPromptAppend: (sessionID: string) => string | undefined;
   readonly steerCoordinator?: SteerCoordinator;
+  readonly delegatedCoordinator?: DelegatedToolCoordinator;
   /** Maximum wait (ms) for agy to settle session/prompt after Soft-Yield session/cancel. */
   readonly cancelYieldTimeoutMs?: number;
+  /** Coalescing window (ms) to batch parallel delegated MCP tool calls into one OpenCode step. */
+  readonly delegatedBatchMs?: number;
   readonly onTurnStart?: (meta: SessionTurnMetadata) => void;
   readonly onTurnEnd?: (meta: SessionTurnMetadata) => void;
 }
@@ -292,7 +302,25 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
 
   async doStream(options: LanguageModelV3CallOptions): Promise<LanguageModelV3StreamResult> {
     const meta = this.deps.getTurnMetadata(options);
-    const { acpClient, config, stateStore, tempStore } = this.deps;
+    const { acpClient, config, stateStore, tempStore, delegatedCoordinator } = this.deps;
+
+    // Continuation hop: check if OpenCode is returning results for a delegated client-executed tool
+    // (`shell`, `subagent`, etc.) whose underlying `agy` `session/prompt` is still suspended.
+    const existingRun = delegatedCoordinator?.getRun(meta.sessionID);
+    if (existingRun && !existingRun.finalized) {
+      if (existingRun.awaitingResults.size > 0) {
+        const extracted = extractDelegatedToolResults(
+          options.prompt,
+          new Set(existingRun.awaitingResults.keys()),
+        );
+        if (extracted) {
+          delegatedCoordinator!.resolveAwaitedCalls(existingRun, extracted, options.prompt);
+          return { stream: this.attachStreamToRun(existingRun, meta, options.abortSignal) };
+        }
+      }
+      // Orphaned or diverged suspended turn (e.g. user hit Esc or reverted while tool ran).
+      await delegatedCoordinator!.abortRun(meta.sessionID);
+    }
 
     // Cap handoff budget to ~60% of the target model's context window (leaving headroom for new turns)
     // so Claude (200k) never overflows while Gemini (1.05M) receives the full configured budget.
@@ -387,42 +415,109 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       tempStore,
     );
 
+    const runAbortController = new AbortController();
+    const run: ActiveDelegatedRun = {
+      sessionID: meta.sessionID,
+      agySessionId,
+      cwd: meta.cwd,
+      modelId: this.modelId,
+      thoughtLevel,
+      nextUserHashes: syncPlan.nextUserHashes,
+      runAbortController,
+      unsubscribeUpdates: () => {},
+      promptSettled: Promise.resolve(),
+      collectedAssistantText: "",
+      sawAnyUpdate: false,
+      softYieldTriggered: false,
+      finalized: false,
+      bufferedUpdates: [],
+      suppressedAcpToolIds: new Set(),
+      inFlightAcpTools: new Set(),
+      emittedAcpTools: new Map(),
+      queuedCalls: [],
+      awaitingResults: new Map(),
+    };
+
+    delegatedCoordinator?.registerRun(run);
+
+    run.unsubscribeUpdates = acpClient.subscribeSession(
+      agySessionId,
+      (notification: SessionNotification) => {
+        if (run.finalized) return;
+        if (run.onUpdate) {
+          run.onUpdate(notification);
+        } else {
+          run.bufferedUpdates.push(notification);
+        }
+      },
+    );
+
+    run.promptSettled = acpClient
+      .prompt(agySessionId, promptBlocks, runAbortController.signal)
+      .then((response) => {
+        const rawUsage = (response as unknown as { usage?: RawAcpUsage }).usage;
+        run.promptOutcome = {
+          ok: true,
+          stopReason: response.stopReason,
+          usage: rawUsage,
+        };
+        run.onPromptSettled?.();
+      })
+      .catch((error) => {
+        run.promptOutcome = { ok: false, error };
+        run.onPromptSettled?.();
+      });
+
+    return { stream: this.attachStreamToRun(run, meta, options.abortSignal) };
+  }
+
+  private attachStreamToRun(
+    run: ActiveDelegatedRun,
+    meta: SessionTurnMetadata,
+    abortSignal?: AbortSignal,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    const { acpClient, config, stateStore, delegatedCoordinator } = this.deps;
+    const delegatedNamesLower = new Set(config.delegateTools.map((t) => t.toLowerCase()));
+    const delegatedBatchMs = Math.max(0, this.deps.delegatedBatchMs ?? DEFAULT_DELEGATED_BATCH_MS);
+
     let onStreamCancelled: (() => void) | null = null;
 
-    const stream = new ReadableStream<LanguageModelV3StreamPart>({
+    const persistWatermark = async () => {
+      await stateStore.set(meta.sessionID, {
+        agySessionId: run.agySessionId,
+        cwd: run.cwd,
+        syncedUserHashes: run.nextUserHashes,
+        lastAssistantSignature: computeAssistantSignature(run.collectedAssistantText),
+        lastModelId: run.modelId,
+        lastThoughtLevel: run.thoughtLevel,
+        lastUpdatedAt: Date.now(),
+      });
+    };
+
+    return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         let reasoningId: string | null = null;
         let textId: string | null = null;
         let partCounter = 0;
-        let collectedAssistantText = "";
-        let latestUsage: LanguageModelV3Usage = emptyUsage();
-        let lastContextUsed: number | undefined;
-        let lastContextSize: number | undefined;
-        let sawAnyUpdate = false;
+        let hopClosed = false;
         let steerPending = false;
-        let softYieldTriggered = false;
-        let streamFinalized = false;
         let graceTimer: NodeJS.Timeout | null = null;
         let cancelFallbackTimer: NodeJS.Timeout | null = null;
+        let delegatedBatchTimer: NodeJS.Timeout | null = null;
         let unregisterSteer: (() => void) | null = null;
 
-        const inFlightTools = new Set<string>();
-        const emittedToolCalls = new Map<
-          string,
-          { name: string; inputJson: string; emittedResult: boolean }
-        >();
-
-        const clearGraceTimer = () => {
+        const clearTimers = () => {
           if (graceTimer) {
             clearTimeout(graceTimer);
             graceTimer = null;
           }
-        };
-
-        const clearCancelFallbackTimer = () => {
           if (cancelFallbackTimer) {
             clearTimeout(cancelFallbackTimer);
             cancelFallbackTimer = null;
+          }
+          if (delegatedBatchTimer) {
+            clearTimeout(delegatedBatchTimer);
+            delegatedBatchTimer = null;
           }
         };
 
@@ -440,56 +535,78 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
           }
         };
 
-        const persistWatermark = async () => {
-          await stateStore.set(meta.sessionID, {
-            agySessionId,
-            cwd: meta.cwd,
-            syncedUserHashes: syncPlan.nextUserHashes,
-            lastAssistantSignature: computeAssistantSignature(collectedAssistantText),
-            lastModelId: this.modelId,
-            lastThoughtLevel: thoughtLevel,
-            lastUpdatedAt: Date.now(),
-          });
+        const onHopAbort = () => {
+          if (hopClosed || run.finalized) return;
+          run.runAbortController.abort();
         };
 
-        controller.enqueue({ type: "stream-start", warnings: [] });
-        this.deps.onTurnStart?.(meta);
-
-        let unsubscribe: () => void = () => {};
-
-        const finalizeTurn = async (response: {
-          stopReason?: StopReason | string;
-          usage?: RawAcpUsage;
-        }) => {
-          if (streamFinalized) return;
-          streamFinalized = true;
-          clearGraceTimer();
-          clearCancelFallbackTimer();
+        const detachFromRun = () => {
+          clearTimers();
           unregisterSteer?.();
           unregisterSteer = null;
-          unsubscribe();
+          if (abortSignal) {
+            abortSignal.removeEventListener("abort", onHopAbort);
+          }
+          run.onUpdate = undefined;
+          run.onDelegatedCallsAvailable = undefined;
+          run.onPromptSettled = undefined;
+        };
+
+        const cleanupCompletedRun = () => {
+          run.finalized = true;
+          run.unsubscribeUpdates();
+          delegatedCoordinator?.removeRun(meta.sessionID, run);
+          for (const pending of run.queuedCalls.splice(0)) {
+            pending.resolveMcp({ content: "Antigravity turn ended before tool execution.", isError: true });
+          }
+          for (const pending of run.awaitingResults.values()) {
+            pending.resolveMcp({ content: "Antigravity turn ended before tool result arrived.", isError: true });
+          }
+          run.awaitingResults.clear();
+        };
+
+        const finalizeRun = async (forcedStopReason?: string) => {
+          if (hopClosed || run.finalized) return;
+          hopClosed = true;
+          detachFromRun();
+          cleanupCompletedRun();
+
+          const outcome = run.promptOutcome;
+          if (outcome && !outcome.ok && !run.softYieldTriggered) {
+            if (abortSignal?.aborted && run.sawAnyUpdate) {
+              await persistWatermark().catch(() => {});
+            }
+            closeReasoning();
+            closeText();
+            controller.enqueue({ type: "error", error: outcome.error });
+            controller.close();
+            this.deps.onTurnEnd?.(meta);
+            return;
+          }
 
           closeReasoning();
           closeText();
 
-          // Close any tool calls that didn't emit a terminal update
-          for (const [callId, rec] of emittedToolCalls.entries()) {
+          // Close any non-delegated ACP tool calls that didn't emit a terminal update
+          for (const [callId, rec] of run.emittedAcpTools.entries()) {
             if (!rec.emittedResult) {
               rec.emittedResult = true;
               controller.enqueue({
                 type: "tool-result",
                 toolCallId: callId,
                 toolName: rec.name,
-                result: softYieldTriggered ? "Cancelled for steering" : "Completed",
+                result: run.softYieldTriggered ? "Cancelled for steering" : "Completed",
                 dynamic: true,
                 providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
               });
             }
           }
 
-          latestUsage = extractUsage(response.usage, {
-            used: lastContextUsed,
-            size: lastContextSize ?? this.deps.contextLimit,
+          const rawUsage = outcome?.ok ? outcome.usage : undefined;
+          const stopReason = forcedStopReason ?? (outcome?.ok ? outcome.stopReason : "cancelled");
+          const latestUsage = extractUsage(rawUsage, {
+            used: run.lastContextUsed,
+            size: run.lastContextSize ?? this.deps.contextLimit,
           });
 
           // Persist the updated watermark BEFORE closing the stream so the next turn immediately
@@ -498,225 +615,318 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
 
           controller.enqueue({
             type: "finish",
-            finishReason: softYieldTriggered
+            finishReason: run.softYieldTriggered
               ? { unified: "stop", raw: "steer_yield" }
-              : mapStopReason(response.stopReason),
+              : mapStopReason(stopReason),
             usage: latestUsage,
           });
           controller.close();
           this.deps.onTurnEnd?.(meta);
         };
 
+        const yieldDelegatedTools = () => {
+          if (hopClosed || run.finalized) return;
+          const batch = run.queuedCalls.splice(0).filter((c) => !c.settled);
+          if (batch.length === 0) return;
+
+          hopClosed = true;
+          detachFromRun();
+          closeReasoning();
+          closeText();
+
+          for (const call of batch) {
+            run.awaitingResults.set(call.callId, call);
+            controller.enqueue({
+              type: "tool-call",
+              toolCallId: call.callId,
+              toolName: call.toolName,
+              input: call.inputJson,
+              providerExecuted: false,
+            });
+          }
+
+          controller.enqueue({
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "delegated_tool" },
+            usage: emptyUsage(),
+          });
+          controller.close();
+          this.deps.onTurnEnd?.(meta);
+        };
+
+        const scheduleDelegatedYield = () => {
+          if (hopClosed || run.finalized || run.queuedCalls.length === 0) return;
+          if (delegatedBatchMs === 0) {
+            yieldDelegatedTools();
+            return;
+          }
+          if (delegatedBatchTimer) return;
+          delegatedBatchTimer = setTimeout(() => {
+            delegatedBatchTimer = null;
+            yieldDelegatedTools();
+          }, delegatedBatchMs);
+          delegatedBatchTimer.unref?.();
+        };
+
         const triggerSoftYield = () => {
-          if (softYieldTriggered || streamFinalized) return;
-          softYieldTriggered = true;
-          clearGraceTimer();
-          void acpClient.cancel(agySessionId);
+          if (run.softYieldTriggered || hopClosed || run.finalized) return;
+          run.softYieldTriggered = true;
+          if (graceTimer) {
+            clearTimeout(graceTimer);
+            graceTimer = null;
+          }
+          void acpClient.cancel(run.agySessionId);
 
           const cancelTimeoutMs =
             this.deps.cancelYieldTimeoutMs ?? DEFAULT_CANCEL_YIELD_TIMEOUT_MS;
           cancelFallbackTimer = setTimeout(() => {
             cancelFallbackTimer = null;
-            void finalizeTurn({ stopReason: "cancelled" });
+            void finalizeRun("cancelled");
           }, cancelTimeoutMs);
           cancelFallbackTimer.unref?.();
         };
 
         const maybeYieldAtBoundary = () => {
-          if (steerPending && !softYieldTriggered && !streamFinalized && inFlightTools.size === 0) {
+          if (
+            steerPending &&
+            !run.softYieldTriggered &&
+            !hopClosed &&
+            !run.finalized &&
+            run.inFlightAcpTools.size === 0
+          ) {
             triggerSoftYield();
           }
         };
 
-        onStreamCancelled = () => {
-          if (streamFinalized) return;
-          streamFinalized = true;
-          clearGraceTimer();
-          clearCancelFallbackTimer();
-          unregisterSteer?.();
-          unregisterSteer = null;
-          unsubscribe();
-          void acpClient.cancel(agySessionId);
-          if (sawAnyUpdate) {
-            void persistWatermark().catch(() => {});
-          }
-          this.deps.onTurnEnd?.(meta);
-        };
+        const handleNotification = (notification: SessionNotification) => {
+          if (hopClosed || run.finalized) return;
+          const update = notification.update;
+          if (!update || typeof update !== "object") return;
+          run.sawAnyUpdate = true;
 
-        unsubscribe = acpClient.subscribeSession(
-          agySessionId,
-          (notification: SessionNotification) => {
-            if (streamFinalized) return;
-            const update = notification.update;
-            if (!update || typeof update !== "object") return;
-            sawAnyUpdate = true;
+          switch (update.sessionUpdate) {
+            case "agent_thought_chunk": {
+              const chunkText =
+                update.content?.type === "text" ? update.content.text : "";
+              if (!chunkText) break;
+              // If the model resumed thinking while an earlier ACP tool call never emitted
+              // a terminal status (e.g. agy backgrounded `run_command` after WaitMsBeforeAsync),
+              // that tool is no longer blocking the model turn.
+              if (run.inFlightAcpTools.size > 0) {
+                run.inFlightAcpTools.clear();
+              }
+              closeText();
+              if (!reasoningId) {
+                reasoningId = `reasoning-${++partCounter}`;
+                controller.enqueue({ type: "reasoning-start", id: reasoningId });
+              }
+              controller.enqueue({
+                type: "reasoning-delta",
+                id: reasoningId,
+                delta: chunkText,
+              });
+              maybeYieldAtBoundary();
+              break;
+            }
 
-            switch (update.sessionUpdate) {
-              case "agent_thought_chunk": {
-                const chunkText =
-                  update.content?.type === "text" ? update.content.text : "";
-                if (!chunkText) break;
-                closeText();
-                if (!reasoningId) {
-                  reasoningId = `reasoning-${++partCounter}`;
-                  controller.enqueue({ type: "reasoning-start", id: reasoningId });
-                }
-                controller.enqueue({
-                  type: "reasoning-delta",
-                  id: reasoningId,
-                  delta: chunkText,
-                });
+            case "agent_message_chunk": {
+              const chunkText =
+                update.content?.type === "text" ? update.content.text : "";
+              if (!chunkText) break;
+              // Same defense-in-depth: text generation proves prior in-progress ACP tools
+              // are already backgrounded/non-blocking in agy.
+              if (run.inFlightAcpTools.size > 0) {
+                run.inFlightAcpTools.clear();
+              }
+              closeReasoning();
+              if (!textId) {
+                textId = `text-${++partCounter}`;
+                controller.enqueue({ type: "text-start", id: textId });
+              }
+              run.collectedAssistantText += chunkText;
+              controller.enqueue({
+                type: "text-delta",
+                id: textId,
+                delta: chunkText,
+              });
+              maybeYieldAtBoundary();
+              break;
+            }
+
+            case "tool_call": {
+              const callId = update.toolCallId;
+              // Suppress duplicate providerExecuted widget when this ACP tool call is an MCP call
+              // that we are delegating directly to OpenCode's native SessionRunner.
+              if (
+                delegatedCoordinator &&
+                isDelegatedAcpToolNotification(update, delegatedNamesLower)
+              ) {
+                run.suppressedAcpToolIds.add(callId);
                 break;
               }
 
-              case "agent_message_chunk": {
-                const chunkText =
-                  update.content?.type === "text" ? update.content.text : "";
-                if (!chunkText) break;
-                closeReasoning();
-                if (!textId) {
-                  textId = `text-${++partCounter}`;
-                  controller.enqueue({ type: "text-start", id: textId });
-                }
-                collectedAssistantText += chunkText;
-                controller.enqueue({
-                  type: "text-delta",
-                  id: textId,
-                  delta: chunkText,
+              closeReasoning();
+              closeText();
+              const toolName = update.title || update.kind || "antigravity_tool";
+              let inputJson = "{}";
+              try {
+                inputJson = JSON.stringify(update.rawInput ?? {});
+              } catch {
+                inputJson = "{}";
+              }
+              if (!run.emittedAcpTools.has(callId)) {
+                run.emittedAcpTools.set(callId, {
+                  name: toolName,
+                  inputJson,
+                  emittedResult: false,
                 });
+                controller.enqueue({
+                  type: "tool-call",
+                  toolCallId: callId,
+                  toolName,
+                  input: inputJson,
+                  providerExecuted: true,
+                  dynamic: true,
+                  providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
+                });
+              }
+              if (update.status === "completed" || update.status === "failed") {
+                run.inFlightAcpTools.delete(callId);
+                const rec = run.emittedAcpTools.get(callId)!;
+                if (!rec.emittedResult) {
+                  rec.emittedResult = true;
+                  const outText =
+                    formatToolCallContent(update.content) ||
+                    formatToolCallContent(update.rawOutput) ||
+                    (update.status === "failed" ? "Tool failed" : "Done");
+                  controller.enqueue({
+                    type: "tool-result",
+                    toolCallId: callId,
+                    toolName: rec.name,
+                    result: outText,
+                    isError: update.status === "failed",
+                    dynamic: true,
+                    providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
+                  });
+                }
+                maybeYieldAtBoundary();
+              } else {
+                run.inFlightAcpTools.add(callId);
+              }
+              break;
+            }
+
+            case "tool_call_update": {
+              const callId = update.toolCallId;
+              if (run.suppressedAcpToolIds.has(callId)) {
                 break;
               }
-
-              case "tool_call": {
+              const existing = run.emittedAcpTools.get(callId);
+              if (update.status === "completed" || update.status === "failed") {
+                run.inFlightAcpTools.delete(callId);
                 closeReasoning();
                 closeText();
-                const callId = update.toolCallId;
-                const toolName = update.title || update.kind || "antigravity_tool";
-                let inputJson = "{}";
-                try {
-                  inputJson = JSON.stringify(update.rawInput ?? {});
-                } catch {
-                  inputJson = "{}";
-                }
-                if (!emittedToolCalls.has(callId)) {
-                  emittedToolCalls.set(callId, {
+                const toolName = existing?.name ?? update.title ?? "antigravity_tool";
+                if (!existing) {
+                  run.emittedAcpTools.set(callId, {
                     name: toolName,
-                    inputJson,
+                    inputJson: "{}",
                     emittedResult: false,
                   });
                   controller.enqueue({
                     type: "tool-call",
                     toolCallId: callId,
                     toolName,
-                    input: inputJson,
+                    input: "{}",
                     providerExecuted: true,
                     dynamic: true,
                     providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
                   });
                 }
-                if (update.status === "completed" || update.status === "failed") {
-                  inFlightTools.delete(callId);
-                  const rec = emittedToolCalls.get(callId)!;
-                  if (!rec.emittedResult) {
-                    rec.emittedResult = true;
-                    const outText =
-                      formatToolCallContent(update.content) ||
-                      formatToolCallContent(update.rawOutput) ||
-                      (update.status === "failed" ? "Tool failed" : "Done");
-                    controller.enqueue({
-                      type: "tool-result",
-                      toolCallId: callId,
-                      toolName: rec.name,
-                      result: outText,
-                      isError: update.status === "failed",
-                      dynamic: true,
-                      providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
-                    });
-                  }
-                  maybeYieldAtBoundary();
-                } else {
-                  inFlightTools.add(callId);
+                const rec = run.emittedAcpTools.get(callId)!;
+                if (!rec.emittedResult) {
+                  rec.emittedResult = true;
+                  const outText =
+                    formatToolCallContent(update.content) ||
+                    formatToolCallContent(update.rawOutput) ||
+                    (update.status === "failed" ? "Tool failed" : "Done");
+                  controller.enqueue({
+                    type: "tool-result",
+                    toolCallId: callId,
+                    toolName: rec.name,
+                    result: outText,
+                    isError: update.status === "failed",
+                    dynamic: true,
+                    providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
+                  });
                 }
-                break;
+                maybeYieldAtBoundary();
               }
-
-              case "tool_call_update": {
-                const callId = update.toolCallId;
-                const existing = emittedToolCalls.get(callId);
-                if (update.status === "completed" || update.status === "failed") {
-                  inFlightTools.delete(callId);
-                  closeReasoning();
-                  closeText();
-                  const toolName = existing?.name ?? update.title ?? "antigravity_tool";
-                  if (!existing) {
-                    emittedToolCalls.set(callId, {
-                      name: toolName,
-                      inputJson: "{}",
-                      emittedResult: false,
-                    });
-                    controller.enqueue({
-                      type: "tool-call",
-                      toolCallId: callId,
-                      toolName,
-                      input: "{}",
-                      providerExecuted: true,
-                      dynamic: true,
-                      providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
-                    });
-                  }
-                  const rec = emittedToolCalls.get(callId)!;
-                  if (!rec.emittedResult) {
-                    rec.emittedResult = true;
-                    const outText =
-                      formatToolCallContent(update.content) ||
-                      formatToolCallContent(update.rawOutput) ||
-                      (update.status === "failed" ? "Tool failed" : "Done");
-                    controller.enqueue({
-                      type: "tool-result",
-                      toolCallId: callId,
-                      toolName: rec.name,
-                      result: outText,
-                      isError: update.status === "failed",
-                      dynamic: true,
-                      providerMetadata: { [PROVIDER_ID]: { acpTool: true } },
-                    });
-                  }
-                  maybeYieldAtBoundary();
-                }
-                break;
-              }
-
-              case "usage_update": {
-                if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
-                  lastContextUsed = update.used;
-                }
-                if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) {
-                  lastContextSize = update.size;
-                }
-                break;
-              }
-
-              default:
-                break;
+              break;
             }
-          },
-        );
+
+            case "usage_update": {
+              if (typeof update.used === "number" && Number.isFinite(update.used) && update.used > 0) {
+                run.lastContextUsed = update.used;
+              }
+              if (typeof update.size === "number" && Number.isFinite(update.size) && update.size > 0) {
+                run.lastContextSize = update.size;
+              }
+              break;
+            }
+
+            default:
+              break;
+          }
+        };
+
+        onStreamCancelled = () => {
+          if (hopClosed || run.finalized) return;
+          hopClosed = true;
+          detachFromRun();
+          cleanupCompletedRun();
+          run.runAbortController.abort();
+          if (run.sawAnyUpdate) {
+            void persistWatermark().catch(() => {});
+          }
+          this.deps.onTurnEnd?.(meta);
+        };
+
+        controller.enqueue({ type: "stream-start", warnings: [] });
+        this.deps.onTurnStart?.(meta);
+
+        if (abortSignal) {
+          if (abortSignal.aborted) {
+            run.runAbortController.abort();
+          } else {
+            abortSignal.addEventListener("abort", onHopAbort, { once: true });
+          }
+        }
+
+        run.onUpdate = handleNotification;
+        run.onDelegatedCallsAvailable = scheduleDelegatedYield;
+        run.onPromptSettled = () => {
+          void finalizeRun();
+        };
 
         if (config.steer && this.deps.steerCoordinator) {
           unregisterSteer = this.deps.steerCoordinator.registerTurn(meta.sessionID, {
             onSteerStateChange: (hasPendingSteer) => {
-              if (softYieldTriggered || streamFinalized) return;
+              if (run.softYieldTriggered || hopClosed || run.finalized) return;
               steerPending = hasPendingSteer;
               if (!hasPendingSteer) {
-                clearGraceTimer();
+                if (graceTimer) {
+                  clearTimeout(graceTimer);
+                  graceTimer = null;
+                }
                 return;
               }
-              if (inFlightTools.size === 0) {
+              if (run.inFlightAcpTools.size === 0) {
                 triggerSoftYield();
               } else if (config.steerToolGraceMs > 0 && !graceTimer) {
                 graceTimer = setTimeout(() => {
                   graceTimer = null;
-                  if (steerPending && !softYieldTriggered && !streamFinalized) {
+                  if (steerPending && !run.softYieldTriggered && !hopClosed && !run.finalized) {
                     triggerSoftYield();
                   }
                 }, config.steerToolGraceMs);
@@ -726,47 +936,26 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
           });
         }
 
-        acpClient
-          .prompt(agySessionId, promptBlocks, options.abortSignal)
-          .then((response) => {
-            const rawUsage = (response as unknown as { usage?: RawAcpUsage }).usage;
-            return finalizeTurn({
-              stopReason: response.stopReason,
-              usage: rawUsage,
-            });
-          })
-          .catch(async (error) => {
-            if (softYieldTriggered) {
-              // Some ACP servers reject `session/prompt` with -32800 on `session/cancel`
-              // instead of resolving with `{ stopReason: "cancelled" }`. Finalize cleanly.
-              await finalizeTurn({ stopReason: "cancelled" });
-              return;
-            }
-            if (streamFinalized) return;
-            streamFinalized = true;
-            clearGraceTimer();
-            clearCancelFallbackTimer();
-            unregisterSteer?.();
-            unregisterSteer = null;
-            unsubscribe();
+        // Flush any updates that arrived while detached between delegated tool hops.
+        if (run.bufferedUpdates.length > 0) {
+          for (const buffered of run.bufferedUpdates.splice(0)) {
+            handleNotification(buffered);
+            if (hopClosed || run.finalized) break;
+          }
+        }
 
-            if (options.abortSignal?.aborted && sawAnyUpdate) {
-              await persistWatermark().catch(() => {});
-            }
-
-            closeReasoning();
-            closeText();
-            controller.enqueue({ type: "error", error });
-            controller.close();
-            this.deps.onTurnEnd?.(meta);
-          });
+        if (!hopClosed && !run.finalized) {
+          if (run.queuedCalls.length > 0) {
+            scheduleDelegatedYield();
+          } else if (run.promptOutcome) {
+            void finalizeRun();
+          }
+        }
       },
       cancel: () => {
         onStreamCancelled?.();
       },
     });
-
-    return { stream };
   }
 
   async doGenerate(options: LanguageModelV3CallOptions): Promise<LanguageModelV3GenerateResult> {

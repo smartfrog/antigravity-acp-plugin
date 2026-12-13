@@ -17,6 +17,13 @@ interface JsonRpcMsg {
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let sessionCounter = 0;
 let reqCounter = 1000;
+interface StoredMcpServer {
+  type?: string;
+  name?: string;
+  url?: string;
+  headers?: Array<{ name: string; value: string }>;
+}
+
 const sessions = new Map<
   string,
   {
@@ -25,6 +32,7 @@ const sessions = new Map<
     thoughtLevel: string;
     history: string[];
     systemPromptAppend: string;
+    mcpServers: StoredMcpServer[];
   }
 >();
 
@@ -85,6 +93,9 @@ rl.on("line", (line) => {
         thoughtLevel: "high",
         history: [],
         systemPromptAppend: meta?.antigravity?.systemPrompt?.append ?? "",
+        mcpServers: Array.isArray(msg.params?.mcpServers)
+          ? (msg.params.mcpServers as StoredMcpServer[])
+          : [],
       });
       send({
         id: msg.id,
@@ -134,12 +145,16 @@ rl.on("line", (line) => {
 
     case "session/resume": {
       const sessionId = String(msg.params?.sessionId ?? "");
-      if (!sessions.has(sessionId)) {
+      const existing = sessions.get(sessionId);
+      if (!existing) {
         send({
           id: msg.id,
           error: { code: -32002, message: `Unknown session ${sessionId}` },
         });
       } else {
+        if (Array.isArray(msg.params?.mcpServers)) {
+          existing.mcpServers = msg.params.mcpServers as StoredMcpServer[];
+        }
         send({ id: msg.id, result: { sessionId } });
       }
       break;
@@ -219,6 +234,159 @@ rl.on("line", (line) => {
 
       void (async () => {
         try {
+          if (joinedText.includes("DELEGATE_MCP_SHELL")) {
+            const mcp = sess?.mcpServers.find((s) => s.type === "http" && typeof s.url === "string");
+            if (!mcp?.url) {
+              send({
+                id: msg.id,
+                error: { code: -32000, message: "No HTTP MCP server attached to session" },
+              });
+              return;
+            }
+
+            // Emit agy's own ACP MCP tool_call notification (should be suppressed as duplicate by plugin)
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "agy-mcp-dup-1",
+                  title: "opencode:shell",
+                  kind: "other",
+                  status: "in_progress",
+                  rawInput: {
+                    ServerName: "opencode",
+                    ToolName: "shell",
+                    Arguments: { command: "curl -O https://example.com/model.fitq" },
+                  },
+                },
+              },
+            });
+
+            const headers: Record<string, string> = { "Content-Type": "application/json" };
+            for (const h of mcp.headers ?? []) {
+              headers[h.name] = h.value;
+            }
+            const fetchAbort = new AbortController();
+            cancelWaiters.push(() => fetchAbort.abort());
+
+            let mcpText = "";
+            try {
+              const res = await fetch(mcp.url, {
+                method: "POST",
+                headers,
+                signal: fetchAbort.signal,
+                body: JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: 99,
+                  method: "tools/call",
+                  params: {
+                    name: "shell",
+                    arguments: { command: "curl -O https://example.com/model.fitq" },
+                  },
+                }),
+              });
+              const json = (await res.json()) as {
+                result?: { content?: Array<{ text?: string }>; isError?: boolean };
+              };
+              mcpText = (json.result?.content ?? []).map((c) => c.text ?? "").join("\n");
+            } catch {
+              send({
+                id: msg.id,
+                result: { stopReason: "cancelled", usage: { inputTokens: 60, outputTokens: 10 } },
+              });
+              return;
+            }
+
+            if (cancelled) {
+              send({
+                id: msg.id,
+                result: { stopReason: "cancelled", usage: { inputTokens: 60, outputTokens: 10 } },
+              });
+              return;
+            }
+
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "agy-mcp-dup-1",
+                  status: "completed",
+                  content: [{ type: "content", content: { type: "text", text: mcpText } }],
+                },
+              },
+            });
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: {
+                    type: "text",
+                    text: `[session=${sessionId} turns=${sess?.history.length}] MCP_RESULT: ${mcpText}`,
+                  },
+                },
+              },
+            });
+            send({
+              id: msg.id,
+              result: {
+                stopReason: "end_turn",
+                usage: { inputTokens: 140, outputTokens: 50, thoughtTokens: 5 },
+              },
+            });
+            return;
+          }
+
+          if (joinedText.includes("BACKGROUND_RUN_COMMAND")) {
+            // Reproduces agy backgrounding `run_command` after WaitMsBeforeAsync:
+            // emits tool_call (in_progress, NEVER completed), then emits text reply while
+            // holding `session/prompt` open waiting for the background task.
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-bg-download",
+                  title: "curl -O model.fitq",
+                  kind: "execute",
+                  status: "in_progress",
+                  rawInput: { CommandLine: "curl -O model.fitq", WaitMsBeforeAsync: 2000 },
+                },
+              },
+            });
+            await waitAbortable(40);
+            if (!cancelled) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: {
+                      type: "text",
+                      text: `[session=${sessionId}] Téléchargement lancé en arrière-plan.`,
+                    },
+                  },
+                },
+              });
+            }
+            const wasCancelled = await waitAbortable(2000);
+            send({
+              id: msg.id,
+              result: {
+                stopReason: wasCancelled ? "cancelled" : "end_turn",
+                usage: { inputTokens: 110, outputTokens: 30 },
+              },
+            });
+            return;
+          }
+
           if (joinedText.includes("LONG_TOOL_LOOP")) {
             send({
               method: "session/update",

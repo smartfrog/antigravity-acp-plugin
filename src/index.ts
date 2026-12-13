@@ -10,6 +10,7 @@ import {
   type DiscoveredModel,
 } from "./acp/models.js";
 import { PLUGIN_ID, PROVIDER_ID, resolveConfig } from "./config.js";
+import { DelegatedToolCoordinator } from "./context/delegated-tools.js";
 import { sanitizeMessagesForExternalProvider } from "./context/sanitize-external.js";
 import { TempAttachmentStore } from "./context/serializer.js";
 import { SteerCoordinator, type SteerInboxEvent } from "./context/steer.js";
@@ -28,11 +29,22 @@ import {
 const MODELS_CACHE_KEY = "antigravity-acp:models:v1";
 const SESSION_KEY_PREFIX = "antigravity-acp:session:";
 
-const DEFAULT_TOOLS_PROMPT = [
-  "You are running inside OpenCode via ACP.",
-  "Additional tools from OpenCode are attached under the `opencode` MCP server.",
-  "Prefer your own built-in tools for reading, editing, searching files, running shell commands, and web lookups; use the `opencode` MCP tools only for capabilities you do not natively have.",
-].join(" ");
+function buildDefaultToolsPrompt(delegatedShellTool?: string): string {
+  if (delegatedShellTool) {
+    return [
+      "You are running inside OpenCode via ACP.",
+      "Additional tools from OpenCode are attached under the `opencode` MCP server.",
+      "Prefer your own built-in tools for reading, editing, searching files, and web lookups.",
+      `For running shell commands, prefer the \`${delegatedShellTool}\` tool on the \`opencode\` MCP server instead of your built-in \`run_command\` so OpenCode can stream live terminal output, enforce native shell permissions, and let the user move long commands to the background with Ctrl+B (keep blocking \`timeout\` <= 120000 ms).`,
+      "Use the other `opencode` MCP tools for OpenCode-specific capabilities you do not natively have.",
+    ].join(" ");
+  }
+  return [
+    "You are running inside OpenCode via ACP.",
+    "Additional tools from OpenCode are attached under the `opencode` MCP server.",
+    "Prefer your own built-in tools for reading, editing, searching files, running shell commands, and web lookups; use the `opencode` MCP tools only for capabilities you do not natively have.",
+  ].join(" ");
+}
 
 interface CachedContextInfo {
   sessionID: string;
@@ -93,7 +105,22 @@ export const antigravityAcpPlugin = Plugin.define({
     const tempStore = new TempAttachmentStore();
     const mcpBridge = new HttpMcpBridge();
     const stateStore = createStorageBackedSessionStore(context);
-    const steerCoordinator = config.steer ? new SteerCoordinator() : undefined;
+    const delegatedToolNamesLower = new Set(config.delegateTools.map((t) => t.toLowerCase()));
+    const delegatedCoordinator =
+      config.tools && delegatedToolNamesLower.size > 0
+        ? new DelegatedToolCoordinator()
+        : undefined;
+
+    const needsEventStream = config.steer || delegatedCoordinator !== undefined;
+    const steerCoordinator = needsEventStream
+      ? new SteerCoordinator({
+          onSessionInterrupted: (sessionID) => {
+            if (delegatedCoordinator?.hasActiveRun(sessionID)) {
+              void delegatedCoordinator.abortRun(sessionID, "Session execution was interrupted by user.");
+            }
+          },
+        })
+      : undefined;
 
     if (steerCoordinator) {
       steerCoordinator.attachEventStream(({ types, signal }) =>
@@ -207,8 +234,14 @@ export const antigravityAcpPlugin = Plugin.define({
     //     `google-interactions`, `gemini`, `openai-chat`, `bedrock-converse`, `mistral-chat`,
     //     `cohere-chat`, and `anthropic-messages` reject on cross-provider handoff.
     for (const hookName of ["context", "compaction", "generate", "title"] as const) {
-      await context.session.hook(hookName, (event) => {
+      await context.session.hook(hookName, async (event) => {
         if (event.model.providerID === PROVIDER_ID) return;
+        if (hookName === "context" && delegatedCoordinator?.hasActiveRun(event.sessionID)) {
+          await delegatedCoordinator.abortRun(
+            event.sessionID,
+            "Session switched to another provider.",
+          );
+        }
         sanitizeMessagesForExternalProvider(event.messages as never[], {
           targetProviderID: event.model.providerID,
         });
@@ -259,34 +292,50 @@ export const antigravityAcpPlugin = Plugin.define({
             if (!config.tools) return [];
             const cached = sessionContextCache.get(sessionID);
             if (!cached) return [];
-            const bridged = filterBridgedTools(cached.tools, config.excludeTools);
+            const bridged = filterBridgedTools(
+              cached.tools,
+              config.excludeTools,
+              config.delegateTools,
+            );
             if (bridged.length === 0) return [];
 
-            mcpBridge.updateTools(bridged, async (toolName, args, signal) => {
-              const allTools = await context.tool.list();
-              const target = allTools.find((t) => t.id === toolName);
-              if (!target) {
-                return { content: `Tool "${toolName}" is not available.`, isError: true };
-              }
-              const result = await target.execute(args as never, {
-                sessionID: sessionID as never,
-                agent: (cached.agent ?? "default") as never,
-                messageID: "acp-mcp-call" as never,
-                callID: `mcp-${Date.now()}` as never,
-                signal,
-                progress: async () => {},
-              } as never);
-              const output =
-                typeof result === "string"
-                  ? result
-                  : typeof result?.output === "string"
-                    ? result.output
-                    : JSON.stringify(result);
-              return { content: output };
-            });
+            mcpBridge.updateTools(
+              bridged,
+              async (toolName, args, signal) => {
+                if (
+                  delegatedCoordinator &&
+                  delegatedToolNamesLower.has(toolName.toLowerCase()) &&
+                  delegatedCoordinator.hasActiveRun(sessionID)
+                ) {
+                  return delegatedCoordinator.delegateToolCall(sessionID, toolName, args, signal);
+                }
+
+                const allTools = await context.tool.list();
+                const target = allTools.find((t) => t.id === toolName);
+                if (!target) {
+                  return { content: `Tool "${toolName}" is not available.`, isError: true };
+                }
+                const result = await target.execute(args as never, {
+                  sessionID: sessionID as never,
+                  agent: (cached.agent ?? "default") as never,
+                  messageID: "acp-mcp-call" as never,
+                  callID: `mcp-${Date.now()}` as never,
+                  signal,
+                  progress: async () => {},
+                } as never);
+                const output =
+                  typeof result === "string"
+                    ? result
+                    : typeof result?.output === "string"
+                      ? result.output
+                      : JSON.stringify(result);
+                return { content: output };
+              },
+              sessionID,
+            );
 
             await mcpBridge.ensureStarted();
-            const server = mcpBridge.toAcpMcpServer();
+            const server = mcpBridge.toAcpMcpServer(sessionID);
             return server ? [server] : [];
           },
           getSystemPromptAppend: (sessionID: string): string | undefined => {
@@ -296,11 +345,23 @@ export const antigravityAcpPlugin = Plugin.define({
             }
             const cached = sessionContextCache.get(sessionID);
             if (config.tools && cached && Object.keys(cached.tools).length > 0) {
-              return DEFAULT_TOOLS_PROMPT;
+              const bridged = filterBridgedTools(
+                cached.tools,
+                config.excludeTools,
+                config.delegateTools,
+              );
+              if (bridged.length === 0) return undefined;
+              const delegatedShell = bridged.find(
+                (t) =>
+                  delegatedToolNamesLower.has(t.name.toLowerCase()) &&
+                  (t.name.toLowerCase() === "shell" || t.name.toLowerCase() === "bash"),
+              )?.name;
+              return buildDefaultToolsPrompt(delegatedShell);
             }
             return undefined;
           },
-          steerCoordinator,
+          steerCoordinator: config.steer ? steerCoordinator : undefined,
+          delegatedCoordinator,
           onTurnStart: (meta) => {
             activeTurnPermissionCtx = {
               sessionID: meta.sessionID as never,
@@ -318,6 +379,7 @@ export const antigravityAcpPlugin = Plugin.define({
     // Cleanup on OpenCode shutdown
     return async () => {
       await steerCoordinator?.dispose();
+      await delegatedCoordinator?.dispose();
       await acpClient.dispose();
       await mcpBridge.dispose();
       tempStore.cleanup();

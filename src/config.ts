@@ -61,6 +61,11 @@ export const PluginConfigSchema = z
     systemPromptAppend: z.union([z.string(), z.boolean()]).default(true),
     /** Disable telemetry flag passed to agy acp */
     disableTelemetry: z.boolean().default(true),
+    /**
+     * Forward OpenCode's own system prompt (agent definition, instructions) to `agy` inside
+     * `systemPrompt.append`. Without it, an OpenCode agent running on Antigravity never sees its role.
+     */
+    forwardSystemPrompt: z.boolean().default(false),
     /** Enable cooperative Soft-Yield steering when OpenCode enqueues `delivery: "steer"` inbox items mid-turn */
     steer: z.boolean().default(true),
     /** Optional grace timeout (ms or duration string like "15s") before cancelling an in-flight tool on steer; 0 = wait for tool completion (matches native OpenCode) */
@@ -89,6 +94,7 @@ export interface PluginConfig {
   readonly excludeTools: readonly string[];
   readonly systemPromptAppend: string | boolean;
   readonly disableTelemetry: boolean;
+  readonly forwardSystemPrompt: boolean;
   readonly steer: boolean;
   readonly steerToolGraceMs: number;
   readonly delegateTools: readonly string[];
@@ -111,6 +117,7 @@ export function resolveConfig(raw: unknown): PluginConfig {
     excludeTools: data.excludeTools,
     systemPromptAppend: data.systemPromptAppend,
     disableTelemetry: data.disableTelemetry,
+    forwardSystemPrompt: data.forwardSystemPrompt,
     steer: data.steer,
     steerToolGraceMs: parseDurationMs(data.steerToolGraceMs, 0),
     delegateTools: data.delegateTools.map((t) => t.trim()).filter(Boolean),

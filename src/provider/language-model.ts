@@ -340,7 +340,10 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
     const syncPlan = planContextSync(options.prompt, existingState, syncBudget);
 
     const mcpServers = await this.deps.getMcpServers(meta.sessionID);
-    const baseSystemPromptAppend = this.deps.getSystemPromptAppend(meta.sessionID);
+    const baseSystemPromptAppend = joinSystemPromptParts(
+      this.deps.getSystemPromptAppend(meta.sessionID),
+      config.forwardSystemPrompt ? extractOpenCodeSystemPrompt(options.prompt) : undefined,
+    );
     const systemPromptHash = hashSystemPrompt(baseSystemPromptAppend);
     const composeSystemPromptAppend = (handoffContext?: string): string | undefined => {
       const parts = [baseSystemPromptAppend, handoffContext].filter(
@@ -1010,4 +1013,25 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       warnings: [],
     };
   }
+}
+
+/**
+ * OpenCode's system messages (agent definition, instructions), wrapped so `agy` can tell them apart from
+ * its own system prompt. The handoff serializer drops system messages on purpose; this is the only path
+ * by which an OpenCode agent's role reaches `agy`.
+ */
+export function extractOpenCodeSystemPrompt(
+  prompt: LanguageModelV3CallOptions["prompt"],
+): string | undefined {
+  const text = prompt
+    .filter((m) => m.role === "system")
+    .map((m) => (typeof m.content === "string" ? m.content.trim() : ""))
+    .filter(Boolean)
+    .join("\n\n");
+  return text ? `<opencode_system_prompt>\n${text}\n</opencode_system_prompt>` : undefined;
+}
+
+function joinSystemPromptParts(...parts: (string | undefined)[]): string | undefined {
+  const kept = parts.filter((p): p is string => Boolean(p && p.trim()));
+  return kept.length > 0 ? kept.join("\n\n") : undefined;
 }

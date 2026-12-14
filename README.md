@@ -57,6 +57,7 @@ npm run build
 | `excludeTools` | `[]` | Glob patterns of tools to exclude from the MCP bridge |
 | `systemPromptAppend` | `true` | Note appended to the `agy` system prompt (`string` or `false`) |
 | `disableTelemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |
+| `forwardSystemPrompt` | `false` | Forward OpenCode's own system prompt (agent definition, instructions) to `agy`, wrapped in `<opencode_system_prompt>` and appended to `systemPrompt.append`, so an OpenCode agent running on Antigravity keeps its role |
 | `steer` | `true` | Cooperatively yield at tool boundaries when OpenCode enqueues `delivery: "steer"` inbox items mid-turn (preserving `delivery: "queue"` until `end_turn`) |
 | `steerToolGraceMs` | `0` | Optional grace timeout (ms or duration string like `"15s"`) before cancelling a running tool on steer (`0` waits for tool completion, matching native OpenCode) |
 

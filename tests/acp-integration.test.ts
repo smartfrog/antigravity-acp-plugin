@@ -7,6 +7,7 @@ import { resolveConfig } from "../src/config.js";
 import { TempAttachmentStore } from "../src/context/serializer.js";
 import { DelegatedToolCoordinator } from "../src/context/delegated-tools.js";
 import { SteerCoordinator } from "../src/context/steer.js";
+import { TURN_OPTIONS_KEY, TurnContextRegistry } from "../src/context/turn-metadata.js";
 import type { SyncedSessionState } from "../src/context/sync.js";
 import { filterBridgedTools, HttpMcpBridge } from "../src/mcp/bridge.js";
 import {
@@ -1071,5 +1072,202 @@ describe("ACP Integration (fake-agy stdio)", () => {
       .join("");
     expect(t3).toContain("turns=3");
     expect(t3).not.toContain("<opencode_runtime_update>");
+  });
+
+  it("forwards OpenCode system prompts end-to-end when forwardSystemPrompt=true and updates once on agent change", async () => {
+    const fakeBin = resolve(process.cwd(), "tests/fixtures/fake-agy-bin.mjs");
+    const config = resolveConfig({
+      command: fakeBin,
+      args: [],
+      disableTelemetry: false,
+      idleTimeout: 0,
+      forwardSystemPrompt: true,
+    });
+    const client = new AcpClientManager(config);
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    disposables.push(() => client.dispose());
+    disposables.push(() => tempStore.cleanup());
+
+    const sessionID = "oc-sess-forward-sys";
+    const acpToolNote = "ACP_TOOL_NOTE: Prefer opencode:shell via call_mcp_tool.";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => acpToolNote,
+    });
+
+    // Turn 1: fresh session forwards <opencode_system_prompt> BEFORE the plugin's ACP tool note
+    const p1: LanguageModelV3Prompt = [
+      { role: "system", content: "You are the ego agent." },
+      { role: "user", content: [{ type: "text", text: "Hello ego" }] },
+    ];
+    const r1 = await model.doStream({ prompt: p1 });
+    const parts1 = await collectStream(r1.stream);
+    const t1 = parts1
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t1).toContain("turns=1");
+    expect(t1).toContain("<opencode_system_prompt>\nYou are the ego agent.\n</opencode_system_prompt>");
+    expect(t1).toContain(acpToolNote);
+    expect(t1.indexOf("<opencode_system_prompt>")).toBeLessThan(t1.indexOf(acpToolNote));
+
+    // Turn 2: unchanged system prompt -> clean resume, no <opencode_runtime_update>
+    const p2: LanguageModelV3Prompt = [
+      ...p1,
+      { role: "assistant", content: [{ type: "text", text: t1 }] },
+      { role: "user", content: [{ type: "text", text: "Second turn" }] },
+    ];
+    const r2 = await model.doStream({ prompt: p2 });
+    const parts2 = await collectStream(r2.stream);
+    const t2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t2).toContain("turns=2");
+    expect(t2).not.toContain("<opencode_runtime_update>");
+
+    // Turn 3: agent switch changes OpenCode system prompt -> one-time <opencode_runtime_update>
+    const p3: LanguageModelV3Prompt = [
+      { role: "system", content: "You are the reviewer agent." },
+      ...p2.slice(1),
+      { role: "assistant", content: [{ type: "text", text: t2 }] },
+      { role: "user", content: [{ type: "text", text: "Review this" }] },
+    ];
+    const r3 = await model.doStream({ prompt: p3 });
+    const parts3 = await collectStream(r3.stream);
+    const t3 = parts3
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t3).toContain("turns=3");
+    expect(t3).toContain("<opencode_runtime_update>");
+    expect(t3).toContain("<opencode_system_prompt>\nYou are the reviewer agent.\n</opencode_system_prompt>");
+    expect(t3.indexOf("<opencode_system_prompt>")).toBeLessThan(t3.indexOf(acpToolNote));
+  });
+
+  it("isolates concurrent parent + subagent sessions (tqLLM + memory-manager regression) so steering still yields parent", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    const delegatedCoordinator = new DelegatedToolCoordinator();
+    const turnRegistry = new TurnContextRegistry();
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+    disposables.push(() => delegatedCoordinator.dispose());
+
+    const parentSid = "ses_parent_tqllm";
+    const subSid = "ses_sub_memory_manager";
+
+    const parentPrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "LONG_TOOL_LOOP" }] },
+    ];
+    const subPrompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Update memory task ds41-perf-profiling" }] },
+    ];
+
+    // Simulate OpenCode's `session.hook("context")` firing in quick succession for both sessions
+    turnRegistry.recordContext(
+      { sessionID: parentSid, agent: "build", variant: "xhigh", tools: {} },
+      parentPrompt,
+    );
+    turnRegistry.recordContext(
+      { sessionID: subSid, agent: "memory-manager", variant: "xhigh", tools: {} },
+      subPrompt,
+    );
+
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      delegatedCoordinator,
+      getTurnMetadata: (callOptions) => {
+        const delegatedHint = delegatedCoordinator.findSessionByAwaitingToolResults(
+          callOptions.prompt,
+        );
+        const resolved = turnRegistry.resolve(callOptions, delegatedHint);
+        return {
+          sessionID: resolved.sessionID,
+          agent: resolved.agent,
+          variant: resolved.variant,
+          cwd: process.cwd(),
+        };
+      },
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    // Launch BOTH parent and subagent concurrently, with OpenCode-style nested providerOptions
+    // (and even without direct `providerOptions.antigravity.sessionID`)
+    const [parentRes, subRes] = await Promise.all([
+      model.doStream({
+        prompt: parentPrompt,
+        providerOptions: {
+          "aisdk:opencode-antigravity-acp": {
+            [TURN_OPTIONS_KEY]: { sessionID: parentSid, agent: "build", thoughtLevel: "xhigh" },
+          },
+        },
+      }),
+      model.doStream({
+        prompt: subPrompt,
+        // Intentionally omit providerOptions on subagent to also exercise prompt-fingerprint isolation
+      }),
+    ]);
+
+    const subPromise = collectStream(subRes.stream);
+
+    // Enqueue a user steer message on parent while subagent is running in parallel
+    const parentParts: LanguageModelV3StreamPart[] = [];
+    const reader = parentRes.stream.getReader();
+    let steered = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parentParts.push(value);
+      if (!steered && value.type === "tool-call" && value.toolCallId === "tc-slow-1") {
+        steered = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID: parentSid,
+            inboxID: "msg-user-steer-parent",
+            item: { type: "user", delivery: "steer" },
+          },
+        });
+      }
+    }
+
+    const subParts = await subPromise;
+    const parentFinish = parentParts.find((p) => p.type === "finish");
+    const subFinish = subParts.find((p) => p.type === "finish");
+
+    // Parent must have yielded cleanly on steer (never clobbered by subagent's turn registration!)
+    expect(steered).toBe(true);
+    expect(parentFinish?.type === "finish" && parentFinish.finishReason).toEqual({
+      unified: "stop",
+      raw: "steer_yield",
+    });
+
+    // Subagent must have completed cleanly on its OWN distinct agySessionId!
+    expect(subFinish?.type === "finish" && subFinish.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    });
+
+    const parentState = await stateStore.get(parentSid);
+    const subState = await stateStore.get(subSid);
+    expect(parentState?.agySessionId).toBeTruthy();
+    expect(subState?.agySessionId).toBeTruthy();
+    expect(parentState!.agySessionId).not.toBe(subState!.agySessionId);
   });
 });

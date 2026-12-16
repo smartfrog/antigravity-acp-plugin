@@ -15,6 +15,7 @@ import { sanitizeMessagesForExternalProvider } from "./context/sanitize-external
 import { TempAttachmentStore } from "./context/serializer.js";
 import { SteerCoordinator, type SteerInboxEvent } from "./context/steer.js";
 import type { SyncedSessionState } from "./context/sync.js";
+import { TURN_OPTIONS_KEY, TurnContextRegistry } from "./context/turn-metadata.js";
 import { filterBridgedTools, HttpMcpBridge } from "./mcp/bridge.js";
 import {
   AntigravityLanguageModel,
@@ -45,13 +46,6 @@ function buildDefaultToolsPrompt(delegatedShellTool?: string): string {
     "Additional tools from OpenCode are attached under the `opencode` MCP server.",
     "Prefer your own built-in tools for reading, editing, searching files, running shell commands, and web lookups; use the `opencode` MCP tools only for capabilities you do not natively have.",
   ].join(" ");
-}
-
-interface CachedContextInfo {
-  sessionID: string;
-  agent?: string;
-  variant?: string;
-  tools: Record<string, { description: string; input: Record<string, unknown> }>;
 }
 
 function createStorageBackedSessionStore(context: Plugin.Context): SessionStateStore {
@@ -132,14 +126,19 @@ export const antigravityAcpPlugin = Plugin.define({
       );
     }
 
-    // Tracks per-session metadata captured from `session.hook("context")` right before `doStream`.
-    const sessionContextCache = new Map<string, CachedContextInfo>();
-    let lastContextInfo: CachedContextInfo | undefined;
-    let activeTurnPermissionCtx: ActiveTurnPermissionContext | undefined;
+    // Tracks per-session metadata captured from `session.hook("context")` right before `doStream`
+    // without cross-session races when parent + subagent sessions run concurrently.
+    const turnContextRegistry = new TurnContextRegistry();
+    const permissionCtxByAgySession = new Map<string, ActiveTurnPermissionContext>();
 
-    // Route ACP permission requests to OpenCode's permission rules.
+    // Route ACP permission requests to OpenCode's permission rules using the exact ACP `sessionId`.
     acpClient.setPermissionHandler(async (params) => {
-      return handleAcpPermissionRequest(params, context.permission, activeTurnPermissionCtx);
+      const turnCtx =
+        (params.sessionId ? permissionCtxByAgySession.get(params.sessionId) : undefined) ??
+        (permissionCtxByAgySession.size === 1
+          ? permissionCtxByAgySession.values().next().value
+          : undefined);
+      return handleAcpPermissionRequest(params, context.permission, turnCtx);
     });
 
     // Load cached models or discover from `agy acp` once.
@@ -177,7 +176,7 @@ export const antigravityAcpPlugin = Plugin.define({
     await context.session.hook(
       "context",
       (event) => {
-        const info: CachedContextInfo = {
+        const info = {
           sessionID: event.sessionID,
           agent: event.agent,
           variant: event.model.variant,
@@ -186,16 +185,21 @@ export const antigravityAcpPlugin = Plugin.define({
             { description: string; input: Record<string, unknown> }
           >,
         };
-        sessionContextCache.set(event.sessionID, info);
-        lastContextInfo = info;
+        turnContextRegistry.recordContext(info, event.messages as ReadonlyArray<Record<string, unknown>>);
 
-        // Pass sessionID and variant cleanly through providerOptions into LanguageModelV3.doStream
-        const existing = (event.options[PROVIDER_ID] as Record<string, unknown> | undefined) ?? {};
-        event.options[PROVIDER_ID] = {
-          ...existing,
+        // Pass sessionID, agent, and variant cleanly through `event.options` into `LanguageModelV3.doStream`
+        // under both `TURN_OPTIONS_KEY` and `PROVIDER_ID` so extraction succeeds regardless of how
+        // OpenCode namespaces `providerOptions`.
+        const turnTag = {
           sessionID: event.sessionID,
           agent: event.agent,
           ...(event.model.variant ? { thoughtLevel: event.model.variant } : {}),
+        };
+        event.options[TURN_OPTIONS_KEY] = turnTag;
+        const existing = (event.options[PROVIDER_ID] as Record<string, unknown> | undefined) ?? {};
+        event.options[PROVIDER_ID] = {
+          ...existing,
+          ...turnTag,
         };
       },
       { providerID: PROVIDER_ID },
@@ -271,27 +275,20 @@ export const antigravityAcpPlugin = Plugin.define({
           stateStore,
           tempStore,
           getTurnMetadata: (callOptions: LanguageModelV3CallOptions): SessionTurnMetadata => {
-            const opts = callOptions.providerOptions?.[PROVIDER_ID] as
-              | Record<string, unknown>
-              | undefined;
-            const sessionID =
-              (typeof opts?.sessionID === "string" && opts.sessionID) ||
-              lastContextInfo?.sessionID ||
-              "default";
-            const cached = sessionContextCache.get(sessionID) ?? lastContextInfo;
+            const delegatedHint = delegatedCoordinator?.findSessionByAwaitingToolResults(
+              callOptions.prompt,
+            );
+            const resolved = turnContextRegistry.resolve(callOptions, delegatedHint);
             return {
-              sessionID,
-              agent:
-                (typeof opts?.agent === "string" ? opts.agent : undefined) ?? cached?.agent,
-              variant:
-                (typeof opts?.thoughtLevel === "string" ? opts.thoughtLevel : undefined) ??
-                cached?.variant,
+              sessionID: resolved.sessionID,
+              agent: resolved.agent,
+              variant: resolved.variant,
               cwd,
             };
           },
           getMcpServers: async (sessionID: string): Promise<McpServer[]> => {
             if (!config.tools) return [];
-            const cached = sessionContextCache.get(sessionID);
+            const cached = turnContextRegistry.getBySessionId(sessionID);
             if (!cached) return [];
             const bridged = filterBridgedTools(
               cached.tools,
@@ -299,13 +296,21 @@ export const antigravityAcpPlugin = Plugin.define({
               config.delegateTools,
             );
             if (bridged.length === 0) return [];
+            const bridgedNamesLower = new Set(bridged.map((t) => t.name.toLowerCase()));
 
             mcpBridge.updateTools(
               bridged,
               async (toolName, args, signal) => {
+                const lower = toolName.toLowerCase();
+                if (!bridgedNamesLower.has(lower)) {
+                  return {
+                    content: `Tool "${toolName}" is not available for this OpenCode agent.`,
+                    isError: true,
+                  };
+                }
                 if (
                   delegatedCoordinator &&
-                  delegatedToolNamesLower.has(toolName.toLowerCase()) &&
+                  delegatedToolNamesLower.has(lower) &&
                   delegatedCoordinator.hasActiveRun(sessionID)
                 ) {
                   return delegatedCoordinator.delegateToolCall(sessionID, toolName, args, signal);
@@ -344,7 +349,7 @@ export const antigravityAcpPlugin = Plugin.define({
             if (typeof config.systemPromptAppend === "string") {
               return config.systemPromptAppend;
             }
-            const cached = sessionContextCache.get(sessionID);
+            const cached = turnContextRegistry.getBySessionId(sessionID);
             if (config.tools && cached && Object.keys(cached.tools).length > 0) {
               const bridged = filterBridgedTools(
                 cached.tools,
@@ -363,14 +368,14 @@ export const antigravityAcpPlugin = Plugin.define({
           },
           steerCoordinator: config.steer ? steerCoordinator : undefined,
           delegatedCoordinator,
-          onTurnStart: (meta) => {
-            activeTurnPermissionCtx = {
+          onTurnStart: (meta, agySessionId) => {
+            permissionCtxByAgySession.set(agySessionId, {
               sessionID: meta.sessionID as never,
               agent: meta.agent,
-            };
+            });
           },
-          onTurnEnd: () => {
-            activeTurnPermissionCtx = undefined;
+          onTurnEnd: (_meta, agySessionId) => {
+            permissionCtxByAgySession.delete(agySessionId);
           },
         });
       },

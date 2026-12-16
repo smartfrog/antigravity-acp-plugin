@@ -28,6 +28,7 @@ import {
   type DelegatedToolCoordinator,
 } from "../context/delegated-tools.js";
 import type { SteerCoordinator } from "../context/steer.js";
+import { extractTurnProviderOptions } from "../context/turn-metadata.js";
 
 const DEFAULT_CANCEL_YIELD_TIMEOUT_MS = 10_000;
 const DEFAULT_DELEGATED_BATCH_MS = 20;
@@ -61,8 +62,8 @@ export interface AntigravityLanguageModelDeps {
   readonly cancelYieldTimeoutMs?: number;
   /** Coalescing window (ms) to batch parallel delegated MCP tool calls into one OpenCode step. */
   readonly delegatedBatchMs?: number;
-  readonly onTurnStart?: (meta: SessionTurnMetadata) => void;
-  readonly onTurnEnd?: (meta: SessionTurnMetadata) => void;
+  readonly onTurnStart?: (meta: SessionTurnMetadata, agySessionId: string) => void;
+  readonly onTurnEnd?: (meta: SessionTurnMetadata, agySessionId: string) => void;
 }
 
 function mapStopReason(reason: StopReason | string | undefined): LanguageModelV3FinishReason {
@@ -340,9 +341,11 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
     const syncPlan = planContextSync(options.prompt, existingState, syncBudget);
 
     const mcpServers = await this.deps.getMcpServers(meta.sessionID);
+    // Place OpenCode's agent system prompt BEFORE the plugin's ACP/MCP tool-routing note so
+    // the ACP tool directive retains recency when both `forwardSystemPrompt` and `tools` are enabled.
     const baseSystemPromptAppend = joinSystemPromptParts(
-      this.deps.getSystemPromptAppend(meta.sessionID),
       config.forwardSystemPrompt ? extractOpenCodeSystemPrompt(options.prompt) : undefined,
+      this.deps.getSystemPromptAppend(meta.sessionID),
     );
     const systemPromptHash = hashSystemPrompt(baseSystemPromptAppend);
     const composeSystemPromptAppend = (handoffContext?: string): string | undefined => {
@@ -401,8 +404,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
 
     // Apply model + thinking level variant on the ACP session
     const thoughtLevel =
-      meta.variant ??
-      (options.providerOptions?.[PROVIDER_ID]?.thoughtLevel as string | undefined);
+      meta.variant ?? extractTurnProviderOptions(options.providerOptions)?.thoughtLevel;
 
     if (isFreshSession || existingState?.lastModelId !== this.modelId) {
       await acpClient.setConfigOption(agySessionId, "model", this.modelId);
@@ -602,7 +604,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
             closeText();
             controller.enqueue({ type: "error", error: outcome.error });
             controller.close();
-            this.deps.onTurnEnd?.(meta);
+            this.deps.onTurnEnd?.(meta, run.agySessionId);
             return;
           }
 
@@ -643,7 +645,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
             usage: latestUsage,
           });
           controller.close();
-          this.deps.onTurnEnd?.(meta);
+          this.deps.onTurnEnd?.(meta, run.agySessionId);
         };
 
         const yieldDelegatedTools = () => {
@@ -673,7 +675,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
             usage: emptyUsage(),
           });
           controller.close();
-          this.deps.onTurnEnd?.(meta);
+          this.deps.onTurnEnd?.(meta, run.agySessionId);
         };
 
         const scheduleDelegatedYield = () => {
@@ -898,11 +900,11 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
           if (run.sawAnyUpdate) {
             void persistWatermark().catch(() => {});
           }
-          this.deps.onTurnEnd?.(meta);
+          this.deps.onTurnEnd?.(meta, run.agySessionId);
         };
 
         controller.enqueue({ type: "stream-start", warnings: [] });
-        this.deps.onTurnStart?.(meta);
+        this.deps.onTurnStart?.(meta, run.agySessionId);
 
         if (abortSignal) {
           if (abortSignal.aborted) {

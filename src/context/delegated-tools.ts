@@ -279,6 +279,21 @@ export class DelegatedToolCoordinator {
     return run !== undefined && !run.finalized;
   }
 
+  /**
+   * Scans the tail of `prompt` for `role: "tool"` results whose `toolCallId` matches one of
+   * our globally unique suspended delegated calls (`oc-del-*`), returning the owning `sessionID`.
+   */
+  findSessionByAwaitingToolResults(prompt: LanguageModelV3Prompt): string | undefined {
+    for (const [sessionID, run] of this.activeRuns.entries()) {
+      if (run.finalized || run.awaitingResults.size === 0) continue;
+      const extracted = extractDelegatedToolResults(prompt, new Set(run.awaitingResults.keys()));
+      if (extracted) {
+        return sessionID;
+      }
+    }
+    return undefined;
+  }
+
   registerRun(run: ActiveDelegatedRun): void {
     this.activeRuns.set(run.sessionID, run);
   }

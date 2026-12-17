@@ -5,34 +5,34 @@ import {
   DelegatedToolCoordinator,
   extractDelegatedToolResults,
   isDelegatedAcpToolNotification,
-  type ActiveDelegatedRun,
+  isOpenCodeMcpToolCall,
 } from "../src/context/delegated-tools.js";
 import { SteerCoordinator } from "../src/context/steer.js";
+import { TurnContextRegistry } from "../src/context/turn-metadata.js";
 import { filterBridgedTools, HttpMcpBridge } from "../src/mcp/bridge.js";
+import { handleAcpPermissionRequest } from "../src/provider/permissions.js";
+import { ActiveTurnRun } from "../src/provider/turn-run.js";
 
-function makeFakeRun(sessionID: string, overrides: Partial<ActiveDelegatedRun> = {}): ActiveDelegatedRun {
-  const ac = new AbortController();
-  return {
+function makeFakeRun(sessionID: string, agySessionId = "agy-1"): ActiveTurnRun {
+  return new ActiveTurnRun({
     sessionID,
-    agySessionId: "agy-1",
+    agySessionId,
     cwd: process.cwd(),
     modelId: "gemini-4-neon",
+    mode: "default",
     nextUserHashes: [],
-    runAbortController: ac,
-    unsubscribeUpdates: () => {},
-    promptSettled: Promise.resolve(),
-    collectedAssistantText: "",
-    sawAnyUpdate: false,
-    softYieldTriggered: false,
-    finalized: false,
-    bufferedUpdates: [],
-    suppressedAcpToolIds: new Set(),
-    inFlightAcpTools: new Set(),
-    emittedAcpTools: new Map(),
-    queuedCalls: [],
-    awaitingResults: new Map(),
-    ...overrides,
-  };
+    config: resolveConfig({}),
+    acpClient: {
+      cancel: async () => {},
+      subscribeSession: () => () => {},
+      prompt: async () => ({ stopReason: "end_turn" }),
+    } as never,
+    stateStore: {
+      get: async () => undefined,
+      set: async () => {},
+      remove: async () => {},
+    },
+  });
 }
 
 describe("Delegated Tools & Per-Session MCP Routing", () => {
@@ -123,6 +123,46 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
     expect(isDelegatedAcpToolNotification({ title: "opencode:shell" }, delegated)).toBe(true);
     expect(isDelegatedAcpToolNotification({ title: "mcp__opencode__subagent" }, delegated)).toBe(true);
     expect(isDelegatedAcpToolNotification({ title: "shell" }, delegated)).toBe(true);
+
+    // Must ALSO match agy's per-session suffixed MCP server names (`opencode_<hash>`) and `MCP Tool <name>` titles
+    expect(
+      isDelegatedAcpToolNotification(
+        {
+          title: "MCP Tool shell",
+          rawInput: {
+            ServerName: "opencode_c0ff7ea9",
+            ToolName: "shell",
+            Arguments: { command: "git log" },
+          },
+        },
+        delegated,
+      ),
+    ).toBe(true);
+    expect(
+      isDelegatedAcpToolNotification(
+        { title: "opencode_39767ac1:subagent" },
+        delegated,
+      ),
+    ).toBe(true);
+    expect(
+      isDelegatedAcpToolNotification(
+        { title: "MCP Tool shell", rawInput: { ServerName: "playwright", ToolName: "shell" } },
+        delegated,
+      ),
+    ).toBe(false);
+    expect(
+      isDelegatedAcpToolNotification(
+        { title: "shell", rawInput: { ServerName: "playwright", ToolName: "shell" } },
+        delegated,
+      ),
+    ).toBe(false);
+    // Native ACP tool kinds must never be suppressed as delegated MCP notifications even if title matches
+    expect(
+      isDelegatedAcpToolNotification(
+        { kind: "execute", title: "shell" },
+        delegated,
+      ),
+    ).toBe(false);
 
     // Must NOT match native agy run_command titles or non-delegated MCP tools
     expect(
@@ -246,5 +286,266 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
     expect(interrupted).toEqual(["s-esc"]);
     expect(outcome2).toEqual({ content: "Interrupted by Esc", isError: true });
     expect(run2.runAbortController.signal.aborted).toBe(true);
+  });
+
+  it("auto-allows suffixed opencode_<hash> MCP tools in permissions and isolates deleted sessions on HttpMcpBridge & TurnContextRegistry", async () => {
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "MCP Tool shell",
+        rawInput: { ServerName: "opencode_c0ff7ea9", ToolName: "shell" },
+      }),
+    ).toBe(true);
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "MCP Tool click",
+        rawInput: { ServerName: "playwright", ToolName: "click" },
+      }),
+    ).toBe(false);
+
+    let assertCalls = 0;
+    const permRes = await handleAcpPermissionRequest(
+      {
+        sessionId: "agy-1",
+        toolCall: {
+          toolCallId: "call_1",
+          title: "MCP Tool shell",
+          rawInput: { ServerName: "opencode_c0ff7ea9", ToolName: "shell" },
+        },
+        options: [{ optionId: "allow-1", name: "Allow once", kind: "allow_once" }],
+      },
+      {
+        assert: async () => {
+          assertCalls += 1;
+        },
+      } as never,
+      "ses_child" as never,
+    );
+    expect(assertCalls).toBe(0);
+    expect(permRes).toEqual({ outcome: { outcome: "selected", optionId: "allow-1" } });
+
+    // Security regression: native file/shell operations whose path/title mentions "opencode" MUST NOT auto-approve!
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "Edit /home/fred/opencode-antigravity-acp/src/index.ts",
+        kind: "edit",
+      }),
+    ).toBe(false);
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "Delete opencode.json",
+        kind: "delete",
+      }),
+    ).toBe(false);
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "opencode:shell",
+        kind: "edit",
+        rawInput: { server: "opencode", tool: "shell" },
+      }),
+    ).toBe(false);
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "Edit /home/fred/opencode-antigravity-acp/src/index.ts",
+      }),
+    ).toBe(false);
+
+    let nativeAssertCalls = 0;
+    const nativePermRes = await handleAcpPermissionRequest(
+      {
+        sessionId: "agy-1",
+        toolCall: {
+          toolCallId: "call_edit_1",
+          title: "Edit /home/fred/opencode-antigravity-acp/src/index.ts",
+          kind: "edit",
+        },
+        options: [
+          { optionId: "allow-1", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-1", name: "Reject once", kind: "reject_once" },
+        ],
+      },
+      {
+        assert: async () => {
+          nativeAssertCalls += 1;
+        },
+      } as never,
+      "ses_child" as never,
+    );
+    expect(nativeAssertCalls).toBe(1);
+    expect(nativePermRes).toEqual({ outcome: { outcome: "selected", optionId: "allow-1" } });
+
+    // Fail-closed regression: missing sessionID must reject rather than auto-allow!
+    let unmappedAssertCalls = 0;
+    const failClosedRes = await handleAcpPermissionRequest(
+      {
+        sessionId: "agy-unknown",
+        toolCall: {
+          toolCallId: "call_exec_unmapped",
+          title: "rm -rf /tmp/foo",
+          kind: "execute",
+        },
+        options: [
+          { optionId: "allow-1", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-1", name: "Reject once", kind: "reject_once" },
+        ],
+      },
+      {
+        assert: async () => {
+          unmappedAssertCalls += 1;
+        },
+      } as never,
+      undefined,
+    );
+    // Security regression: third-party servers starting with `opencode-`/`opencode_` (non-hex) and dotted titles MUST NOT auto-approve!
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "MCP Tool exec",
+        rawInput: { ServerName: "opencode-custom", ToolName: "exec" },
+      }),
+    ).toBe(false);
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "MCP Tool exec",
+        rawInput: { ServerName: "opencode_ext", ToolName: "exec" },
+      }),
+    ).toBe(false);
+    expect(
+      isOpenCodeMcpToolCall({
+        title: "opencode.json",
+      }),
+    ).toBe(false);
+
+    // Fail-closed regression: missing sessionID must reject EVEN for opencode MCP tool calls!
+    const failClosedMcpRes = await handleAcpPermissionRequest(
+      {
+        sessionId: "agy-unknown",
+        toolCall: {
+          toolCallId: "call_mcp_unmapped",
+          title: "MCP Tool shell",
+          rawInput: { ServerName: "opencode", ToolName: "shell" },
+        },
+        options: [
+          { optionId: "allow-1", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-1", name: "Reject once", kind: "reject_once" },
+        ],
+      },
+      {
+        assert: async () => {
+          unmappedAssertCalls += 1;
+        },
+      } as never,
+      undefined,
+    );
+    expect(failClosedMcpRes).toEqual({ outcome: { outcome: "selected", optionId: "reject-1" } });
+    expect(unmappedAssertCalls).toBe(0);
+    expect(failClosedRes).toEqual({ outcome: { outcome: "selected", optionId: "reject-1" } });
+
+    // Deleted session on HttpMcpBridge must NOT fall back to another session's executor!
+    const bridge = new HttpMcpBridge();
+    disposables.push(() => bridge.dispose());
+    bridge.updateTools(
+      [{ name: "shell", description: "A", inputSchema: {} }],
+      async () => ({ content: "from-A" }),
+      "sess-A",
+    );
+    bridge.updateTools(
+      [{ name: "shell", description: "B", inputSchema: {} }],
+      async () => ({ content: "from-B" }),
+      "sess-B",
+    );
+    await bridge.ensureStarted();
+    const srvA = bridge.toAcpMcpServer("sess-A");
+    expect(srvA && "url" in srvA).toBe(true);
+    if (!srvA || !("url" in srvA)) return;
+
+    bridge.removeSession("sess-A");
+    const h = srvA.headers[0]!;
+    const res = await fetch(srvA.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", [h.name]: h.value },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "shell", arguments: {} },
+      }),
+    });
+    const json = (await res.json()) as { result?: { isError?: boolean; content?: Array<{ text?: string }> } };
+    expect(json.result?.isError).toBe(true);
+    expect(json.result?.content?.[0]?.text).toContain("unavailable");
+
+    // TurnContextRegistry.removeSession evicts session and lastContext
+    const registry = new TurnContextRegistry();
+    registry.recordContext({ sessionID: "sess-del", agent: "build", variant: "high" });
+    expect(registry.getBySessionId("sess-del")).toBeDefined();
+    registry.removeSession("sess-del");
+    expect(registry.getBySessionId("sess-del")).toBeUndefined();
+    expect(
+      registry.resolve({
+        prompt: [{ role: "user", content: [{ type: "text", text: "unique prompt" }] }],
+      }).sessionID,
+    ).toBe("default");
+  });
+
+  it("evicts and aborts a superseded run when registerRun is called concurrently for the same sessionID", async () => {
+    const coordinator = new DelegatedToolCoordinator();
+    disposables.push(() => coordinator.dispose());
+
+    const run1 = makeFakeRun("s-race", "agy-old");
+    const run2 = makeFakeRun("s-race", "agy-new");
+    coordinator.registerRun(run1);
+    const pendingCall = coordinator.delegateToolCall(
+      "s-race",
+      "shell",
+      { command: "echo hi" },
+      new AbortController().signal,
+    );
+
+    coordinator.registerRun(run2);
+    const outcome = await pendingCall;
+    expect(outcome.isError).toBe(true);
+    expect(outcome.content).toContain("Superseded");
+    expect(run1.finalized).toBe(true);
+    expect(coordinator.getSessionIdForAgySession("agy-old")).toBeUndefined();
+    expect(coordinator.getSessionIdForAgySession("agy-new")).toBe("s-race");
+  });
+
+  it("deduplicates concurrent HttpMcpBridge.ensureStarted() and rejects malformed JSON-RPC bodies without crashing", async () => {
+    const bridge = new HttpMcpBridge();
+    disposables.push(() => bridge.dispose());
+    bridge.updateTools(
+      [{ name: "shell", description: "shell", inputSchema: {} }],
+      async () => ({ content: "ok" }),
+      "sess-concurrent",
+    );
+
+    await Promise.all([bridge.ensureStarted(), bridge.ensureStarted(), bridge.ensureStarted()]);
+    const srv = bridge.toAcpMcpServer("sess-concurrent");
+    expect(srv && "url" in srv).toBe(true);
+    if (!srv || !("url" in srv)) return;
+
+    const h = srv.headers[0]!;
+    // JSON `null` must return HTTP 400 JSON-RPC invalid request (never crash the server)
+    const nullRes = await fetch(srv.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", [h.name]: h.value },
+      body: "null",
+    });
+    expect(nullRes.status).toBe(400);
+
+    // Missing `method` must also return 400
+    const badObjRes = await fetch(srv.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", [h.name]: h.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 7 }),
+    });
+    expect(badObjRes.status).toBe(400);
+
+    // Server remains healthy afterward
+    const pingRes = await fetch(srv.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", [h.name]: h.value },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "ping" }),
+    });
+    expect(pingRes.status).toBe(200);
   });
 });

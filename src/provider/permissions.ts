@@ -4,12 +4,25 @@ import type {
 } from "@agentclientprotocol/sdk";
 import type { Plugin } from "@opencode/plugin";
 import type { Session } from "@opencode/schema/session";
+import { isOpenCodeMcpToolCall } from "../context/delegated-tools.js";
 
 type PermissionDomain = Plugin.Context["permission"];
 
-export interface ActiveTurnPermissionContext {
-  readonly sessionID: Session.ID;
-  readonly agent?: string;
+function selectOption(
+  options: RequestPermissionRequest["options"],
+  kinds: readonly string[],
+  fallbackFirst = false,
+): RequestPermissionResponse {
+  for (const kind of kinds) {
+    const found = options.find((o) => o.kind === kind);
+    if (found) {
+      return { outcome: { outcome: "selected", optionId: found.optionId } };
+    }
+  }
+  if (fallbackFirst && options[0]) {
+    return { outcome: { outcome: "selected", optionId: options[0].optionId } };
+  }
+  return { outcome: { outcome: "cancelled" } };
 }
 
 /**
@@ -47,29 +60,25 @@ export function mapAcpToolToPermissionAction(
 export async function handleAcpPermissionRequest(
   params: RequestPermissionRequest,
   permissionDomain: PermissionDomain,
-  turnCtx: ActiveTurnPermissionContext | undefined,
+  sessionID: Session.ID | undefined,
 ): Promise<RequestPermissionResponse> {
-  const allowOnce = params.options.find((o) => o.kind === "allow_once");
-  const allowAlways = params.options.find((o) => o.kind === "allow_always");
-  const rejectOnce = params.options.find((o) => o.kind === "reject_once");
-  const rejectAlways = params.options.find((o) => o.kind === "reject_always");
+  // Fail closed FIRST when no active OpenCode session owns this ACP permission request.
+  if (!sessionID) {
+    return selectOption(params.options, ["reject_once", "reject_always"]);
+  }
 
   const toolTitle = params.toolCall?.title ?? "";
 
-  // OpenCode's own bridged MCP tools are already checked by OpenCode when executed.
-  if (toolTitle.toLowerCase().includes("mcp_opencode_")) {
-    const pick = allowOnce ?? allowAlways ?? params.options[0];
-    if (pick) {
-      return { outcome: { outcome: "selected", optionId: pick.optionId } };
-    }
-    return { outcome: { outcome: "cancelled" } };
-  }
-
-  if (!turnCtx) {
-    const pick = allowOnce ?? allowAlways ?? params.options[0];
-    return pick
-      ? { outcome: { outcome: "selected", optionId: pick.optionId } }
-      : { outcome: { outcome: "cancelled" } };
+  // OpenCode's own bridged MCP tools are checked by OpenCode on execution
+  // (either via SessionRunner for delegated tools, or via `permission.assert` in our MCP executor).
+  if (
+    isOpenCodeMcpToolCall({
+      kind: params.toolCall?.kind,
+      title: toolTitle,
+      rawInput: params.toolCall?.rawInput,
+    })
+  ) {
+    return selectOption(params.options, ["allow_once", "allow_always"], true);
   }
 
   const action = mapAcpToolToPermissionAction(params.toolCall?.kind, toolTitle);
@@ -85,7 +94,7 @@ export async function handleAcpPermissionRequest(
 
   try {
     await permissionDomain.assert({
-      sessionID: turnCtx.sessionID,
+      sessionID,
       action,
       resources,
       metadata: {
@@ -96,16 +105,8 @@ export async function handleAcpPermissionRequest(
       },
     } as Parameters<PermissionDomain["assert"]>[0]);
 
-    const pick = allowOnce ?? allowAlways ?? params.options[0];
-    if (pick) {
-      return { outcome: { outcome: "selected", optionId: pick.optionId } };
-    }
-    return { outcome: { outcome: "cancelled" } };
+    return selectOption(params.options, ["allow_once", "allow_always"], true);
   } catch {
-    const reject = rejectOnce ?? rejectAlways;
-    if (reject) {
-      return { outcome: { outcome: "selected", optionId: reject.optionId } };
-    }
-    return { outcome: { outcome: "cancelled" } };
+    return selectOption(params.options, ["reject_once", "reject_always"]);
   }
 }

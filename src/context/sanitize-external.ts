@@ -1,23 +1,10 @@
 import { PROVIDER_ID } from "../config.js";
+import { formatAiSdkToolOutput, safeStringify, truncateMiddle } from "../utils/text.js";
 
-export interface ExternalToolResultContentItem {
-  readonly type: string;
-  readonly text?: string;
-  readonly uri?: string;
-  readonly mime?: string;
-  readonly name?: string;
-}
-
-export interface ExternalToolResultValue {
-  readonly type: string;
-  readonly value?: unknown;
-}
-
-export interface ExternalMessagePart {
+interface ExternalMessagePart {
   readonly type: string;
   readonly id?: string;
   readonly name?: string;
-  readonly namespace?: string;
   readonly input?: unknown;
   readonly result?: unknown;
   readonly text?: string;
@@ -34,7 +21,7 @@ export interface ExternalHookMessage {
   readonly [key: string]: unknown;
 }
 
-export interface SanitizeExternalOptions {
+interface SanitizeExternalOptions {
   /** Target provider ID for the outgoing request (e.g. "google-ai-plan", "anthropic", "openai"). */
   readonly targetProviderID?: string;
   /** Maximum total character budget allocated to detailed folded tool entries (most recent first). */
@@ -53,18 +40,6 @@ const MAX_COMPACT_NAMES_PER_GROUP = 5;
 
 const ANTHROPIC_NATIVE_SERVER_TOOLS = new Set(["web_search", "code_execution", "web_fetch"]);
 
-function truncateMiddle(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const marker = `\n... [truncated ${text.length - maxChars} chars] ...\n`;
-  if (maxChars <= marker.length + 8) {
-    return text.slice(0, Math.max(0, maxChars));
-  }
-  const keep = maxChars - marker.length;
-  const head = Math.floor(keep * 0.65);
-  const tail = keep - head;
-  return text.slice(0, head) + marker + text.slice(text.length - tail);
-}
-
 function compactSingleLine(text: string, maxChars: number): string {
   const single = text.replace(/\s+/g, " ").trim();
   if (single.length <= maxChars) return single;
@@ -75,7 +50,10 @@ function hasAntigravityMetadata(part: ExternalMessagePart | undefined): boolean 
   if (!part) return false;
   return (
     part.providerMetadata?.[PROVIDER_ID] !== undefined ||
-    part.native?.[PROVIDER_ID] !== undefined
+    part.native?.[PROVIDER_ID] !== undefined ||
+    // OpenCode persists flattened `{ acpTool: true }` under `native` (DB) or `providerMetadata` (hooks).
+    part.native?.acpTool === true ||
+    part.providerMetadata?.acpTool === true
   );
 }
 
@@ -84,7 +62,7 @@ function hasForeignNativeMetadata(part: ExternalMessagePart | undefined): boolea
   for (const map of [part.providerMetadata, part.native]) {
     if (!map || typeof map !== "object") continue;
     for (const [key, val] of Object.entries(map)) {
-      if (key === PROVIDER_ID || val === undefined || val === null) continue;
+      if (key === PROVIDER_ID || key === "acpTool" || val === undefined || val === null) continue;
       if (typeof val === "object" && !Array.isArray(val)) {
         if (Object.keys(val).length > 0) return true;
       } else {
@@ -125,82 +103,17 @@ function shouldFoldPair(
 }
 
 function formatToolInput(input: unknown, maxChars: number): string {
-  if (input === undefined || input === null) return "";
-  if (typeof input === "string") {
-    const trimmed = input.trim();
-    if (!trimmed || trimmed === "{}") return "";
-    return truncateMiddle(trimmed, maxChars);
-  }
-  if (typeof input === "object" && !Array.isArray(input) && Object.keys(input).length === 0) {
-    return "";
-  }
-  try {
-    const json = JSON.stringify(input);
-    if (!json || json === "{}") return "";
-    return truncateMiddle(json, maxChars);
-  } catch {
-    return truncateMiddle(String(input), maxChars);
-  }
-}
-
-function formatToolResultValue(
-  result: unknown,
-  maxChars: number,
-): { readonly isError: boolean; readonly text: string } {
-  if (result === undefined || result === null) {
-    return { isError: false, text: "" };
-  }
-  if (typeof result === "string") {
-    return { isError: false, text: truncateMiddle(result, maxChars) };
-  }
-  if (typeof result === "object" && "type" in result) {
-    const typed = result as ExternalToolResultValue;
-    if (typed.type === "text") {
-      return { isError: false, text: truncateMiddle(String(typed.value ?? ""), maxChars) };
-    }
-    if (typed.type === "error") {
-      const errStr =
-        typeof typed.value === "string"
-          ? typed.value
-          : safeStringify(typed.value);
-      return { isError: true, text: truncateMiddle(errStr, maxChars) };
-    }
-    if (typed.type === "json") {
-      return { isError: false, text: truncateMiddle(safeStringify(typed.value), maxChars) };
-    }
-    if (typed.type === "content" && Array.isArray(typed.value)) {
-      const pieces: string[] = [];
-      for (const rawItem of typed.value) {
-        if (!rawItem || typeof rawItem !== "object") continue;
-        const item = rawItem as ExternalToolResultContentItem;
-        if (item.type === "text" && typeof item.text === "string") {
-          pieces.push(item.text);
-        } else if (item.type === "file") {
-          const label = item.name || item.mime || "file";
-          pieces.push(`[file: ${label}]`);
-        }
-      }
-      return { isError: false, text: truncateMiddle(pieces.join("\n"), maxChars) };
-    }
-  }
-  return { isError: false, text: truncateMiddle(safeStringify(result), maxChars) };
-}
-
-function safeStringify(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+  const str = safeStringify(input).trim();
+  return !str || str === "{}" ? "" : truncateMiddle(str, maxChars);
 }
 
 interface FoldedExecution {
   readonly name: string;
-  readonly detailedText: string;
+  readonly input: unknown;
+  readonly hasResult: boolean;
+  readonly result: unknown;
   readonly cache?: unknown;
-  mode: "detailed" | "compact";
+  detailedText?: string;
 }
 
 type MessageSegment =
@@ -213,25 +126,23 @@ interface MessagePlan {
 }
 
 function renderDetailedExecution(
-  name: string,
-  input: unknown,
-  hasResult: boolean,
-  result: unknown,
+  exec: FoldedExecution,
   maxInputChars: number,
   maxOutputChars: number,
 ): string {
-  const headerName = compactSingleLine(name || "antigravity_tool", MAX_TOOL_NAME_HEADER_CHARS);
+  const headerName = compactSingleLine(exec.name || "antigravity_tool", MAX_TOOL_NAME_HEADER_CHARS);
   const lines: string[] = [`[Antigravity tool: ${headerName}]`];
 
-  const inputStr = formatToolInput(input, maxInputChars);
+  const inputStr = formatToolInput(exec.input, maxInputChars);
   if (inputStr) {
     lines.push(`Input: ${inputStr}`);
   }
 
-  if (hasResult) {
-    const formatted = formatToolResultValue(result, maxOutputChars);
-    if (formatted.text.trim()) {
-      lines.push(formatted.isError ? `Error:\n${formatted.text}` : `Output:\n${formatted.text}`);
+  if (exec.hasResult) {
+    const formatted = formatAiSdkToolOutput(exec.result);
+    const text = truncateMiddle(formatted.content, maxOutputChars);
+    if (text.trim()) {
+      lines.push(formatted.isError ? `Error:\n${text}` : `Output:\n${text}`);
     } else if (formatted.isError) {
       lines.push("Error: Tool failed");
     }
@@ -268,7 +179,7 @@ function renderFoldedRun(executions: readonly FoldedExecution[]): {
     if (exec.cache !== undefined) {
       carriedCache = exec.cache;
     }
-    if (exec.mode === "detailed") {
+    if (exec.detailedText !== undefined) {
       flushCompact();
       chunks.push(exec.detailedText);
     } else {
@@ -327,9 +238,10 @@ export function sanitizeMessagesForExternalProvider<T extends ExternalHookMessag
 
     // Index tool-call and tool-result parts inside this assistant message by id.
     const callsById = new Map<string, ExternalMessagePart>();
-    const resultsById = new Map<string, ExternalMessagePart[]>();
+    const resultsById = new Map<string, Array<{ index: number; part: ExternalMessagePart }>>();
 
-    for (const part of msg.content) {
+    for (let i = 0; i < msg.content.length; i++) {
+      const part = msg.content[i];
       if (!part || typeof part !== "object") continue;
       if (part.type === "tool-call" && typeof part.id === "string" && part.id.length > 0) {
         if (!callsById.has(part.id)) {
@@ -337,52 +249,17 @@ export function sanitizeMessagesForExternalProvider<T extends ExternalHookMessag
         }
       } else if (part.type === "tool-result" && typeof part.id === "string" && part.id.length > 0) {
         const list = resultsById.get(part.id);
-        if (list) list.push(part);
-        else resultsById.set(part.id, [part]);
+        if (list) list.push({ index: i, part });
+        else resultsById.set(part.id, [{ index: i, part }]);
       }
-    }
-
-    // Determine which part indices in this assistant message should be folded.
-    const foldableCallIndices = new Set<number>();
-    const foldableResultIndices = new Set<number>();
-    const resultIndexById = new Map<string, number[]>();
-
-    for (let i = 0; i < msg.content.length; i++) {
-      const part = msg.content[i];
-      if (!part || typeof part !== "object") continue;
-
-      if (part.type === "tool-call") {
-        const id = typeof part.id === "string" ? part.id : undefined;
-        const pairedResult = id ? resultsById.get(id)?.[0] : undefined;
-        const isProviderExecutedTool = part.providerExecuted === true || pairedResult !== undefined;
-        if (!isProviderExecutedTool) continue;
-
-        if (shouldFoldPair(part, pairedResult, targetProviderID)) {
-          foldableCallIndices.add(i);
-          if (id) convertedToolCallIds.add(id);
-        }
-      } else if (part.type === "tool-result") {
-        const id = typeof part.id === "string" ? part.id : undefined;
-        const pairedCall = id ? callsById.get(id) : undefined;
-        if (shouldFoldPair(pairedCall, part, targetProviderID)) {
-          foldableResultIndices.add(i);
-          if (id) {
-            const indices = resultIndexById.get(id);
-            if (indices) indices.push(i);
-            else resultIndexById.set(id, [i]);
-          }
-        }
-      }
-    }
-
-    if (foldableCallIndices.size === 0 && foldableResultIndices.size === 0) {
-      continue;
     }
 
     const consumedResults = new Set<number>();
     const segments: MessageSegment[] = [];
+    let foldedAny = false;
 
     const pushExecution = (exec: FoldedExecution) => {
+      foldedAny = true;
       allExecutions.push(exec);
       const last = segments.at(-1);
       if (last && last.kind === "folded") {
@@ -393,80 +270,74 @@ export function sanitizeMessagesForExternalProvider<T extends ExternalHookMessag
     };
 
     for (let i = 0; i < msg.content.length; i++) {
-      const part = msg.content[i]!;
-
-      if (foldableCallIndices.has(i)) {
-        const id = typeof part.id === "string" ? part.id : undefined;
-        let matchedResult: ExternalMessagePart | undefined;
-        if (id) {
-          const candidates = resultIndexById.get(id);
-          if (candidates) {
-            const matchIdx = candidates.find((idx) => !consumedResults.has(idx));
-            if (matchIdx !== undefined) {
-              consumedResults.add(matchIdx);
-              matchedResult = msg.content[matchIdx];
-            }
-          }
-        }
-
-        const toolName = part.name ?? matchedResult?.name ?? "antigravity_tool";
-        const exec: FoldedExecution = {
-          name: toolName,
-          detailedText: renderDetailedExecution(
-            toolName,
-            part.input,
-            matchedResult !== undefined,
-            matchedResult?.result,
-            maxSingleToolInputChars,
-            maxSingleToolOutputChars,
-          ),
-          cache: matchedResult?.cache ?? part.cache,
-          mode: "compact",
-        };
-        pushExecution(exec);
+      const part = msg.content[i];
+      if (!part || typeof part !== "object") {
+        segments.push({ kind: "keep", part: part! });
         continue;
       }
 
-      if (foldableResultIndices.has(i)) {
-        if (consumedResults.has(i)) {
+      if (part.type === "tool-call") {
+        const id = typeof part.id === "string" && part.id.length > 0 ? part.id : undefined;
+        const candidates = id ? resultsById.get(id) : undefined;
+        const nextResult = candidates?.find((c) => !consumedResults.has(c.index));
+        const isProviderExecutedTool = part.providerExecuted === true || nextResult !== undefined;
+
+        if (isProviderExecutedTool && shouldFoldPair(part, nextResult?.part, targetProviderID)) {
+          if (id) convertedToolCallIds.add(id);
+          if (nextResult) consumedResults.add(nextResult.index);
+          const toolName = part.name ?? nextResult?.part.name ?? "antigravity_tool";
+          pushExecution({
+            name: toolName,
+            input: part.input,
+            hasResult: nextResult !== undefined,
+            result: nextResult?.part.result,
+            cache: nextResult?.part.cache ?? part.cache,
+          });
           continue;
         }
-        consumedResults.add(i);
-        const toolName = part.name ?? "antigravity_tool";
-        const exec: FoldedExecution = {
-          name: toolName,
-          detailedText: renderDetailedExecution(
-            toolName,
-            undefined,
-            true,
-            part.result,
-            maxSingleToolInputChars,
-            maxSingleToolOutputChars,
-          ),
-          cache: part.cache,
-          mode: "compact",
-        };
-        pushExecution(exec);
-        continue;
+      } else if (part.type === "tool-result") {
+        if (consumedResults.has(i)) continue;
+        const id = typeof part.id === "string" && part.id.length > 0 ? part.id : undefined;
+        const pairedCall = id ? callsById.get(id) : undefined;
+        if (shouldFoldPair(pairedCall, part, targetProviderID)) {
+          consumedResults.add(i);
+          const toolName = part.name ?? "antigravity_tool";
+          pushExecution({
+            name: toolName,
+            input: undefined,
+            hasResult: true,
+            result: part.result,
+            cache: part.cache,
+          });
+          continue;
+        }
       }
 
       segments.push({ kind: "keep", part });
     }
 
-    plans.push({ messageIndex: msgIdx, segments });
+    if (foldedAny) {
+      plans.push({ messageIndex: msgIdx, segments });
+    }
   }
 
   if (plans.length === 0) {
     return false;
   }
 
-  // Allocate detailed character budget strictly from the most recent Antigravity tool execution backwards.
+  // Allocate detailed character budget lazily from the most recent execution backwards,
+  // avoiding formatting work for older executions that stay compact.
   let remainingBudget = Math.max(0, maxTotalFoldedChars);
   for (let i = allExecutions.length - 1; i >= 0; i--) {
     const exec = allExecutions[i]!;
-    if (exec.detailedText.length <= remainingBudget) {
-      exec.mode = "detailed";
-      remainingBudget -= exec.detailedText.length;
+    const rendered = renderDetailedExecution(
+      exec,
+      maxSingleToolInputChars,
+      maxSingleToolOutputChars,
+    );
+    if (rendered.length <= remainingBudget) {
+      exec.detailedText = rendered;
+      remainingBudget -= rendered.length;
     } else {
       break;
     }

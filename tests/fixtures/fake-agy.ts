@@ -30,6 +30,7 @@ const sessions = new Map<
     cwd: string;
     model: string;
     thoughtLevel: string;
+    mode: string;
     history: string[];
     systemPromptAppend: string;
     mcpServers: StoredMcpServer[];
@@ -91,6 +92,7 @@ rl.on("line", (line) => {
         cwd: String(msg.params?.cwd ?? process.cwd()),
         model: "gemini-4-neon",
         thoughtLevel: "high",
+        mode: "default",
         history: [],
         systemPromptAppend: meta?.antigravity?.systemPrompt?.append ?? "",
         mcpServers: Array.isArray(msg.params?.mcpServers)
@@ -173,6 +175,7 @@ rl.on("line", (line) => {
       if (sess) {
         if (msg.params?.configId === "model") sess.model = String(msg.params.value);
         if (msg.params?.configId === "thought_level") sess.thoughtLevel = String(msg.params.value);
+        if (msg.params?.configId === "mode") sess.mode = String(msg.params.value);
       }
       send({ id: msg.id, result: { configOptions: [] } });
       break;
@@ -245,6 +248,24 @@ rl.on("line", (line) => {
             }
 
             // Emit agy's own ACP MCP tool_call notification (should be suppressed as duplicate by plugin)
+            const isSuffixedAndParallel = joinedText.includes("DELEGATE_MCP_SHELL_SUFFIXED_AND_PARALLEL");
+            if (isSuffixedAndParallel) {
+              // Parallel non-delegated ACP tool starting in Hop 1 and finishing in Hop 2
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call",
+                    toolCallId: "agy-parallel-read-1",
+                    title: "File src/foo.ts",
+                    kind: "read",
+                    status: "in_progress",
+                    rawInput: { Path: "/tmp/foo.ts" },
+                  },
+                },
+              });
+            }
             send({
               method: "session/update",
               params: {
@@ -252,11 +273,11 @@ rl.on("line", (line) => {
                 update: {
                   sessionUpdate: "tool_call",
                   toolCallId: "agy-mcp-dup-1",
-                  title: "opencode:shell",
+                  title: isSuffixedAndParallel ? "MCP Tool shell" : "opencode:shell",
                   kind: "other",
                   status: "in_progress",
                   rawInput: {
-                    ServerName: "opencode",
+                    ServerName: isSuffixedAndParallel ? "opencode_c0ff7ea9" : "opencode",
                     ToolName: "shell",
                     Arguments: { command: "curl -O https://example.com/model.fitq" },
                   },
@@ -307,6 +328,20 @@ rl.on("line", (line) => {
               return;
             }
 
+            if (isSuffixedAndParallel) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "agy-parallel-read-1",
+                    status: "completed",
+                    content: [{ type: "content", content: { type: "text", text: "file contents ok" } }],
+                  },
+                },
+              });
+            }
             send({
               method: "session/update",
               params: {
@@ -591,6 +626,52 @@ rl.on("line", (line) => {
           }
 
           // Emit thinking chunk
+          if (joinedText.includes("MULTI_BLOCK_TEXT")) {
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Let me check." },
+                },
+              },
+            });
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-mb-1",
+                  title: "read_file",
+                  kind: "read",
+                  status: "completed",
+                  rawInput: { path: "README.md" },
+                  content: [{ type: "content", content: { type: "text", text: "ok" } }],
+                },
+              },
+            });
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Found the bug and fixed it." },
+                },
+              },
+            });
+            send({
+              id: msg.id,
+              result: {
+                stopReason: "end_turn",
+                usage: { inputTokens: 80, outputTokens: 20 },
+              },
+            });
+            return;
+          }
+
           send({
             method: "session/update",
             params: {
@@ -636,7 +717,7 @@ rl.on("line", (line) => {
             sess?.history.length === 1 && sess.systemPromptAppend
               ? `\n[SYS_APPEND_LEN=${sess.systemPromptAppend.length}] ${sess.systemPromptAppend}`
               : "";
-          const reply = `[session=${sessionId} model=${sess?.model}/${sess?.thoughtLevel} turns=${sess?.history.length} promptLen=${joinedText.length}] ECHO: ${joinedText}${sysPart}`;
+          const reply = `[session=${sessionId} model=${sess?.model}/${sess?.thoughtLevel} mode=${sess?.mode} turns=${sess?.history.length} promptLen=${joinedText.length}] ECHO: ${joinedText}${sysPart}`;
           send({
             method: "session/update",
             params: {

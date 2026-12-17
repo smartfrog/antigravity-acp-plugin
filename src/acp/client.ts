@@ -34,12 +34,6 @@ export interface AcpResumeSessionOptions {
   mcpServers?: McpServer[];
 }
 
-export interface AcpForkSessionOptions {
-  sessionId: string;
-  cwd: string;
-  mcpServers?: McpServer[];
-}
-
 export type RawSessionResponse = NewSessionResponse & {
   models?: {
     availableModels?: Array<{ modelId: string; name?: string; description?: string }>;
@@ -74,12 +68,18 @@ export class AcpClientManager {
     this.permissionHandler = handler;
   }
 
-  get capabilities(): InitializeResponse["agentCapabilities"] | undefined {
-    return this.initResponse?.agentCapabilities;
-  }
-
   get isRunning(): boolean {
     return this.process !== null && this.process.exitCode === null && !this.process.killed;
+  }
+
+  private resetProcessState(child: ChildProcessWithoutNullStreams): void {
+    if (this.process === child) {
+      this.process = null;
+      this.connection = null;
+      this.initResponse = null;
+      this.sessionPromptChains.clear();
+      this.clearIdleTimer();
+    }
   }
 
   /**
@@ -127,25 +127,8 @@ export class AcpClientManager {
       }
     });
 
-    child.on("exit", () => {
-      if (this.process === child) {
-        this.process = null;
-        this.connection = null;
-        this.initResponse = null;
-        this.sessionPromptChains.clear();
-        this.clearIdleTimer();
-      }
-    });
-
-    child.on("error", () => {
-      if (this.process === child) {
-        this.process = null;
-        this.connection = null;
-        this.initResponse = null;
-        this.sessionPromptChains.clear();
-        this.clearIdleTimer();
-      }
-    });
+    child.on("exit", () => this.resetProcessState(child));
+    child.on("error", () => this.resetProcessState(child));
 
     const input = Writable.toWeb(child.stdin) as WritableStream<Uint8Array>;
     const output = Readable.toWeb(child.stdout) as ReadableStream<Uint8Array>;
@@ -187,7 +170,7 @@ export class AcpClientManager {
     this.connection = connection;
 
     try {
-      this.initResponse = await connection.agent.request("initialize", {
+      const response = await connection.agent.request("initialize", {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {},
         clientInfo: {
@@ -195,9 +178,15 @@ export class AcpClientManager {
           version: PLUGIN_VERSION,
         },
       });
+      if (this.process !== child) {
+        throw new Error("ACP process stopped during initialization.");
+      }
+      this.initResponse = response;
       this.touchActivity();
     } catch (error) {
-      await this.stopProcess();
+      if (this.process === child) {
+        await this.stopProcess();
+      }
       const stderrMsg = this.stderrTail.join("\n");
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(
@@ -225,6 +214,10 @@ export class AcpClientManager {
 
   async newSession(options: AcpNewSessionOptions): Promise<RawSessionResponse> {
     await this.ensureStarted();
+    const conn = this.connection;
+    if (!conn) {
+      throw new Error("ACP connection closed.");
+    }
     this.touchActivity();
     const params: {
       cwd: string;
@@ -243,24 +236,18 @@ export class AcpClientManager {
         },
       };
     }
-    const result = await this.connection!.agent.request("session/new", params);
+    const result = await conn.agent.request("session/new", params);
     return result as RawSessionResponse;
   }
 
   async resumeSession(options: AcpResumeSessionOptions): Promise<RawSessionResponse> {
     await this.ensureStarted();
+    const conn = this.connection;
+    if (!conn) {
+      throw new Error("ACP connection closed.");
+    }
     this.touchActivity();
-    return await this.connection!.agent.request<RawSessionResponse>("session/resume", {
-      sessionId: options.sessionId,
-      cwd: options.cwd,
-      mcpServers: options.mcpServers ?? [],
-    });
-  }
-
-  async forkSession(options: AcpForkSessionOptions): Promise<RawSessionResponse> {
-    await this.ensureStarted();
-    this.touchActivity();
-    return await this.connection!.agent.request<RawSessionResponse>("session/fork", {
+    return await conn.agent.request<RawSessionResponse>("session/resume", {
       sessionId: options.sessionId,
       cwd: options.cwd,
       mcpServers: options.mcpServers ?? [],
@@ -322,37 +309,45 @@ export class AcpClientManager {
       }
 
       await this.ensureStarted();
+      if (signal?.aborted) {
+        throw new Error("Aborted before prompt started.");
+      }
+      const conn = this.connection;
+      if (!conn) {
+        throw new Error("ACP connection closed.");
+      }
+
       this.activeTurns += 1;
       this.clearIdleTimer();
 
       const onAbort = () => {
         void this.cancel(sessionId);
       };
-      if (signal) {
-        if (signal.aborted) {
-          this.activeTurns = Math.max(0, this.activeTurns - 1);
-          this.touchActivity();
-          throw new Error("Aborted before prompt started.");
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-      }
+      signal?.addEventListener("abort", onAbort, { once: true });
 
       try {
-        return await this.connection!.agent.request("session/prompt", {
+        return await conn.agent.request("session/prompt", {
           sessionId,
           prompt: promptBlocks,
         });
       } finally {
-        if (signal) {
-          signal.removeEventListener("abort", onAbort);
-        }
+        signal?.removeEventListener("abort", onAbort);
         this.activeTurns = Math.max(0, this.activeTurns - 1);
         this.touchActivity();
       }
     } finally {
-      releaseTurn();
-      if (this.sessionPromptChains.get(sessionId) === turnGate) {
-        this.sessionPromptChains.delete(sessionId);
+      // Never release `turnGate` before `previous` finishes, even if this queued caller aborted;
+      // otherwise a third queued turn would overlap with the still-running earlier turn.
+      const finish = () => {
+        releaseTurn();
+        if (this.sessionPromptChains.get(sessionId) === turnGate) {
+          this.sessionPromptChains.delete(sessionId);
+        }
+      };
+      if (previous) {
+        void previous.finally(finish);
+      } else {
+        finish();
       }
     }
   }
@@ -385,18 +380,19 @@ export class AcpClientManager {
   }
 
   async stopProcess(): Promise<void> {
-    this.clearIdleTimer();
-    this.sessionPromptChains.clear();
     const child = this.process;
-    this.process = null;
-    this.connection = null;
-    this.initResponse = null;
-    if (child && child.exitCode === null && !child.killed) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Ignore kill error
+    if (child) {
+      this.resetProcessState(child);
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // Ignore kill error
+        }
       }
+    } else {
+      this.clearIdleTimer();
+      this.sessionPromptChains.clear();
     }
   }
 

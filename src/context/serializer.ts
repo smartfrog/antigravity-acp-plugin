@@ -1,76 +1,22 @@
-import { existsSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 import type { LanguageModelV3Message } from "@ai-sdk/provider";
+import { formatAiSdkToolOutput, safeStringify, truncateMiddle } from "../utils/text.js";
 
 export interface SerializeOptions {
-  /** Maximum total character budget for the full history */
+  /** Maximum total character budget for the serialized history */
   maxChars: number;
-  /** Optional inline character cap (e.g. for `delta` prompts sent inside `session/prompt` below agy's ~191KB limit) */
-  inlineMaxChars?: number;
   /** Mode determines the framing wrapper */
   mode: "handoff" | "delta";
   /** Maximum chars for a single tool result before middle-truncation */
   maxToolResultChars?: number;
-  /** Optional store to spill overflow history (between inlineMaxChars and maxChars) to a readable file */
-  tempStore?: TempAttachmentStore;
 }
 
 const DEFAULT_MAX_TOOL_RESULT_CHARS = 12_000;
 const DEFAULT_MAX_TOOL_INPUT_CHARS = 4_000;
 const INLINE_MEDIA_MAX_BYTES = 20 * 1024 * 1024; // 20 MB
-
-/**
- * Truncates long strings in the middle so both the start and end remain visible.
- */
-function truncateMiddle(text: string, maxChars: number): string {
-  if (text.length <= maxChars) return text;
-  const marker = `\n... [truncated ${text.length - maxChars} chars] ...\n`;
-  const keep = Math.max(0, maxChars - marker.length);
-  const head = Math.floor(keep * 0.65);
-  const tail = keep - head;
-  return text.slice(0, head) + marker + text.slice(text.length - tail);
-}
-
-/**
- * Safely stringifies a tool output value from AI SDK v3.
- */
-function formatToolOutput(output: unknown, maxChars: number): string {
-  if (output == null) return "";
-  if (typeof output === "string") {
-    return truncateMiddle(output, maxChars);
-  }
-  if (typeof output === "object" && "type" in output) {
-    const typed = output as { type: string; value?: unknown };
-    if (typed.type === "text" || typed.type === "error-text") {
-      return truncateMiddle(String(typed.value ?? ""), maxChars);
-    }
-    if (typed.type === "json" || typed.type === "error-json") {
-      try {
-        return truncateMiddle(JSON.stringify(typed.value, null, 2), maxChars);
-      } catch {
-        return truncateMiddle(String(typed.value), maxChars);
-      }
-    }
-    if (typed.type === "content" && Array.isArray(typed.value)) {
-      const parts = typed.value
-        .map((p: unknown) => {
-          if (typeof p === "object" && p && "type" in p && (p as { type: string }).type === "text") {
-            return String((p as { text?: string }).text ?? "");
-          }
-          return "[non-text tool content]";
-        })
-        .join("\n");
-      return truncateMiddle(parts, maxChars);
-    }
-  }
-  try {
-    return truncateMiddle(JSON.stringify(output), maxChars);
-  } catch {
-    return truncateMiddle(String(output), maxChars);
-  }
-}
 
 /**
  * Renders a single LanguageModelV3Message into readable, compact markdown text.
@@ -103,20 +49,12 @@ export function renderMessageForContext(
       if (part.type === "text") {
         if (part.text.trim()) chunks.push(part.text);
       } else if (part.type === "tool-call") {
-        let inputStr = "";
-        try {
-          inputStr =
-            typeof part.input === "string"
-              ? part.input
-              : JSON.stringify(part.input);
-        } catch {
-          inputStr = String(part.input);
-        }
+        const inputStr = safeStringify(part.input);
         chunks.push(
           `[Tool Call: ${part.toolName}(${truncateMiddle(inputStr, DEFAULT_MAX_TOOL_INPUT_CHARS)})]`,
         );
       } else if (part.type === "tool-result") {
-        const out = formatToolOutput(part.output, maxToolResultChars);
+        const out = truncateMiddle(formatAiSdkToolOutput(part.output, 2).content, maxToolResultChars);
         chunks.push(`[Tool Result: ${part.toolName}]\n${out}`);
       }
       // Deliberately skip `reasoning` parts from prior models to keep handoff crisp and high-signal.
@@ -129,7 +67,7 @@ export function renderMessageForContext(
     const chunks: string[] = [];
     for (const part of message.content) {
       if (part.type === "tool-result") {
-        const out = formatToolOutput(part.output, maxToolResultChars);
+        const out = truncateMiddle(formatAiSdkToolOutput(part.output, 2).content, maxToolResultChars);
         chunks.push(`[Tool Result: ${part.toolName}]\n${out}`);
       }
     }
@@ -141,10 +79,8 @@ export function renderMessageForContext(
 }
 
 /**
- * Serializes a list of prior OpenCode messages into a framed context block that:
- * 1. Keeps the most recent turns intact within `inlineMaxChars` (safely below `agy`'s per-turn truncation limit).
- * 2. When earlier turns are omitted inline and `tempStore` is provided, writes the full history
- *    (up to `maxChars`, e.g. 150k tokens) to a temporary file and links it so `agy` can read older details on demand.
+ * Serializes prior OpenCode messages into a framed context block, preserving the first turn
+ * (initial goal / compaction checkpoint) and as many recent turns as fit within `maxChars`.
  */
 export function serializeHistoryForAgy(
   messages: readonly LanguageModelV3Message[],
@@ -176,47 +112,39 @@ export function serializeHistoryForAgy(
       ? "\n</opencode_conversation_history>"
       : "\n</opencode_intervening_turns>";
 
-  const effectiveInlineLimit =
-    options.inlineMaxChars !== undefined
-      ? Math.min(options.maxChars, options.inlineMaxChars)
-      : options.maxChars;
-  const inlineBudget = Math.max(1000, effectiveInlineLimit - header.length - footer.length - 300);
+  const budget = Math.max(1000, options.maxChars - header.length - footer.length - 300);
 
-  // Fast path: check if the entire rendered history fits within inlineBudget.
+  // Fast path: check if the entire rendered history fits within budget.
   const totalRenderedChars = rendered.reduce((acc, s, idx) => acc + s.length + (idx > 0 ? 2 : 0), 0);
-  if (totalRenderedChars <= inlineBudget) {
+  if (totalRenderedChars <= budget) {
     return header + rendered.join("\n\n") + footer;
   }
 
-  // Head + Tail preservation: always keep the first entry (initial goal / compaction checkpoint)
-  // when there are multiple turns, then pack as many recent turns from the end as possible.
+  // Head + Tail preservation: keep the first entry when multiple turns exist, then pack newest turns.
   let headEntry: string | null = null;
   let tailStartIdx = 0;
-  let tailBudget = inlineBudget;
+  let tailBudget = budget;
 
   if (rendered.length >= 2) {
-    const maxHeadChars = Math.max(400, Math.floor(inlineBudget * 0.25));
+    const maxHeadChars = Math.max(400, Math.floor(budget * 0.25));
     const first = rendered[0]!;
     headEntry = first.length <= maxHeadChars ? first : truncateMiddle(first, maxHeadChars);
     tailStartIdx = 1;
-    tailBudget = Math.max(400, inlineBudget - headEntry.length - 4);
+    tailBudget = Math.max(400, budget - headEntry.length - 4);
   }
 
-  // Walk backwards from the most recent message down to tailStartIdx so recent context is always preserved.
   const tailSelected: string[] = [];
   let used = 0;
   let omittedCount = 0;
 
   for (let i = rendered.length - 1; i >= tailStartIdx; i--) {
     const entry = rendered[i]!;
-    const sep = tailSelected.length > 0 ? 2 : 0; // "\n\n"
+    const sep = tailSelected.length > 0 ? 2 : 0;
     if (used + entry.length + sep <= tailBudget) {
       tailSelected.push(entry);
       used += entry.length + sep;
     } else if (tailSelected.length === 0) {
-      // Even the single most recent message exceeds budget — keep head+tail of it.
       tailSelected.push(truncateMiddle(entry, tailBudget));
-      used = tailBudget;
       omittedCount = i - tailStartIdx;
       break;
     } else {
@@ -227,35 +155,10 @@ export function serializeHistoryForAgy(
 
   tailSelected.reverse();
 
-  let overflowNote = "";
-  if (omittedCount > 0) {
-    let overflowPath: string | null = null;
-    if (options.tempStore && options.maxChars > effectiveInlineLimit) {
-      // Build the full transcript up to `options.maxChars` (starting from the end) and save to a temp file.
-      const fullSelected: string[] = [];
-      let fullUsed = 0;
-      for (let i = rendered.length - 1; i >= 0; i--) {
-        const entry = rendered[i]!;
-        const sep = fullSelected.length > 0 ? 2 : 0;
-        if (fullUsed + entry.length + sep <= options.maxChars) {
-          fullSelected.push(entry);
-          fullUsed += entry.length + sep;
-        } else {
-          break;
-        }
-      }
-      fullSelected.reverse();
-      const fullText = fullSelected.join("\n\n");
-      overflowPath = options.tempStore.write(
-        Buffer.from(fullText, "utf8"),
-        "opencode-session-history.md",
-      );
-    }
-
-    overflowNote = overflowPath
-      ? `[... ${omittedCount} earlier turn(s) omitted inline to stay within prompt limit; full prior history up to ${Math.round(options.maxChars / 4)} tokens saved at: ${overflowPath} — use your file read tool if you need older details ...]\n\n`
-      : `[... ${omittedCount} earlier turn(s) omitted to stay within context handoff budget ...]\n\n`;
-  }
+  const overflowNote =
+    omittedCount > 0
+      ? `[... ${omittedCount} earlier turn(s) omitted to stay within context handoff budget ...]\n\n`
+      : "";
 
   const body = headEntry
     ? `${headEntry}\n\n${overflowNote}${tailSelected.join("\n\n")}`
@@ -264,25 +167,66 @@ export function serializeHistoryForAgy(
   return header + body + footer;
 }
 
+const MAX_TEMP_FILES = 128;
+const MAX_TEMP_FILENAME_CHARS = 120;
+
+function resolveTempBaseDir(): string {
+  try {
+    const st = lstatSync("/tmp/opencode");
+    const uid = process.getuid?.();
+    if (!st.isSymbolicLink() && st.isDirectory() && (uid === undefined || st.uid === uid)) {
+      return "/tmp/opencode";
+    }
+  } catch {
+    // Fall back to OS tmpdir when /tmp/opencode does not exist or is inaccessible.
+  }
+  return tmpdir();
+}
+
 /**
  * Tracks temporary attachment files written for oversized/unsupported binary inputs
- * so they can be cleaned up cleanly when the plugin disposes.
+ * so they remain bounded in long-running daemons and are cleaned up on plugin dispose.
  */
 export class TempAttachmentStore {
   private dir: string | null = null;
+  private seq = 0;
+  private readonly writtenFiles: string[] = [];
+
+  private ensureDir(): string {
+    if (this.dir && existsSync(this.dir)) {
+      return this.dir;
+    }
+    const base = resolveTempBaseDir();
+    try {
+      this.dir = mkdtempSync(join(base, "opencode-agy-attachments-"));
+    } catch {
+      this.dir = mkdtempSync(join(tmpdir(), "opencode-agy-attachments-"));
+    }
+    return this.dir;
+  }
 
   write(data: Uint8Array, filename: string): string {
-    if (!this.dir) {
-      const baseTmp = existsSync("/tmp/opencode") ? "/tmp/opencode" : tmpdir();
-      this.dir = mkdtempSync(join(baseTmp, "opencode-agy-attachments-"));
+    const dir = this.ensureDir();
+    const safeName =
+      (filename.replace(/[^\w.-]+/g, "_") || "attachment").slice(0, MAX_TEMP_FILENAME_CHARS);
+    const fullPath = join(dir, `${Date.now()}-${++this.seq}-${safeName}`);
+    writeFileSync(fullPath, data, { mode: 0o600 });
+    this.writtenFiles.push(fullPath);
+    while (this.writtenFiles.length > MAX_TEMP_FILES) {
+      const oldest = this.writtenFiles.shift();
+      if (oldest) {
+        try {
+          rmSync(oldest, { force: true });
+        } catch {
+          // Ignore prune errors
+        }
+      }
     }
-    const safeName = filename.replace(/[^\w.-]+/g, "_") || "attachment";
-    const fullPath = join(this.dir, `${Date.now()}-${safeName}`);
-    writeFileSync(fullPath, data);
     return fullPath;
   }
 
   cleanup(): void {
+    this.writtenFiles.length = 0;
     if (this.dir) {
       try {
         rmSync(this.dir, { recursive: true, force: true });
@@ -296,8 +240,7 @@ export class TempAttachmentStore {
 
 /**
  * Converts the current user message (plus optional handoff/delta context) into ACP `ContentBlock[]`.
- * IMPORTANT: The user's current message is placed FIRST so it can NEVER be truncated by `agy`,
- * followed by the prior conversation history context block.
+ * Places the current user message FIRST so it can never be truncated by `agy`.
  */
 export function buildAcpPromptBlocks(
   currentMessage: LanguageModelV3Message,
@@ -352,7 +295,6 @@ export function buildAcpPromptBlocks(
           }
         }
 
-        // Fallback: save to temporary file and reference its path for agy's read tool.
         if (rawBytes) {
           const path = tempStore.write(rawBytes, part.filename ?? "attachment");
           blocks.push({
@@ -388,16 +330,22 @@ export function buildAcpPromptBlocks(
 function toBytes(data: Uint8Array | string | URL): Uint8Array | null {
   if (data instanceof Uint8Array) return data;
   if (typeof data === "string") {
-    // Handle data URLs or base64 strings
-    const dataUrlMatch = /^data:[^;]+;base64,(.*)$/s.exec(data);
-    if (dataUrlMatch) {
-      return Buffer.from(dataUrlMatch[1]!, "base64");
+    // Handle RFC 2397 base64 data URLs including parameters like `data:text/plain;charset=utf-8;base64,...`
+    const base64DataUrl = /^data:[^,]*;base64,(.*)$/s.exec(data);
+    if (base64DataUrl) {
+      return Buffer.from(base64DataUrl[1]!, "base64");
     }
-    try {
-      return Buffer.from(data, "base64");
-    } catch {
-      return Buffer.from(data, "utf8");
+    // Handle non-base64 RFC 2397 data URLs like `data:text/plain,hello%20world`
+    const plainDataUrl = /^data:[^,]*,(.*)$/s.exec(data);
+    if (plainDataUrl) {
+      const body = plainDataUrl[1]!;
+      try {
+        return Buffer.from(decodeURIComponent(body), "utf8");
+      } catch {
+        return Buffer.from(body, "utf8");
+      }
     }
+    return Buffer.from(data, "base64");
   }
   return null;
 }

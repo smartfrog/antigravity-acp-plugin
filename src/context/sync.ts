@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 import type { LanguageModelV3Message, LanguageModelV3Prompt } from "@ai-sdk/provider";
-import { serializeHistoryForAgy, type TempAttachmentStore } from "./serializer.js";
+import { serializeHistoryForAgy } from "./serializer.js";
+
+/** Safe inline character cap for `session/prompt` delta turns (below `agy`'s ~191KB limit). */
+export const INLINE_DELTA_MAX_CHARS = 160_000;
 
 export interface SyncedSessionState {
   readonly agySessionId: string;
@@ -11,6 +14,8 @@ export interface SyncedSessionState {
   readonly lastAssistantSignature?: string;
   readonly lastModelId?: string;
   readonly lastThoughtLevel?: string;
+  /** Last ACP mode applied to `agy` ("plan" vs "default") so exiting plan mode resets it cleanly */
+  readonly lastMode?: "plan" | "default";
   /** Hash of the last `systemPromptAppend` delivered to `agy` (so resumed sessions get runtime updates once) */
   readonly lastSystemPromptHash?: string;
   readonly lastUpdatedAt: number;
@@ -119,28 +124,9 @@ export function splitPrompt(prompt: LanguageModelV3Prompt): {
       currentMessage: { role: "user", content: [{ type: "text", text: "" }] },
     };
   }
-
-  // Find the last user message. In normal turns it's the final element.
-  let lastUserIdx = -1;
-  for (let i = nonSystem.length - 1; i >= 0; i--) {
-    if (nonSystem[i]!.role === "user") {
-      lastUserIdx = i;
-      break;
-    }
-  }
-
-  if (lastUserIdx === -1 || lastUserIdx < nonSystem.length - 1) {
-    // Either there is no user message, or trailing assistant/tool messages exist after the last
-    // user message (e.g. mid-turn tool continuation). Keep all preceding messages intact so none are dropped.
-    return {
-      priorMessages: nonSystem.slice(0, -1),
-      currentMessage: nonSystem[nonSystem.length - 1]!,
-    };
-  }
-
   return {
-    priorMessages: nonSystem.slice(0, lastUserIdx),
-    currentMessage: nonSystem[lastUserIdx]!,
+    priorMessages: nonSystem.slice(0, -1),
+    currentMessage: nonSystem[nonSystem.length - 1]!,
   };
 }
 
@@ -154,7 +140,6 @@ export function splitPrompt(prompt: LanguageModelV3Prompt): {
 export interface ContextSyncBudget {
   readonly maxChars: number;
   readonly inlineMaxChars?: number;
-  readonly tempStore?: TempAttachmentStore;
 }
 
 export function planContextSync(
@@ -182,25 +167,29 @@ export function planContextSync(
     ? [...priorUserEntries.map((e) => e.hash), currentHash]
     : priorUserEntries.map((e) => e.hash);
 
+  // `handoff-new` is delivered via `systemPrompt.append` on `session/new`, which does not suffer
+  // from `agy`'s ~191KB user-turn truncation limit — use the full `maxChars` budget inline!
+  const buildHandoff = (
+    reason: "mid-session-switch" | "history-diverged" | "delta-overflow",
+    previousAgySessionId?: string,
+  ): SyncDecision => ({
+    kind: "handoff-new",
+    reason,
+    ...(previousAgySessionId ? { previousAgySessionId } : {}),
+    contextPrefix: serializeHistoryForAgy(priorMessages, {
+      maxChars: budget.maxChars,
+      mode: "handoff",
+    }),
+    currentMessage,
+    nextUserHashes,
+  });
+
   // Case 1: No existing agy session for this OpenCode session
   if (!existingState) {
     if (priorMessages.length === 0) {
       return { kind: "clean-new", currentMessage, nextUserHashes };
     }
-    // `handoff-new` is delivered via `systemPrompt.append` on `session/new`, which does not suffer
-    // from `agy`'s ~191KB user-turn truncation limit — use the full `maxChars` budget inline!
-    const contextPrefix = serializeHistoryForAgy(priorMessages, {
-      maxChars: budget.maxChars,
-      tempStore: budget.tempStore,
-      mode: "handoff",
-    });
-    return {
-      kind: "handoff-new",
-      reason: "mid-session-switch",
-      contextPrefix,
-      currentMessage,
-      nextUserHashes,
-    };
+    return buildHandoff("mid-session-switch");
   }
 
   // Case 2: Existing agy session — verify its syncedUserHashes is a valid prefix of priorUserEntries
@@ -212,19 +201,7 @@ export function planContextSync(
 
   if (!isPrefix) {
     // History diverged (revert, edit, mid-session fork, or compaction) → rebuild cleanly.
-    const contextPrefix = serializeHistoryForAgy(priorMessages, {
-      maxChars: budget.maxChars,
-      tempStore: budget.tempStore,
-      mode: "handoff",
-    });
-    return {
-      kind: "handoff-new",
-      reason: "history-diverged",
-      previousAgySessionId: existingState.agySessionId,
-      contextPrefix,
-      currentMessage,
-      nextUserHashes,
-    };
+    return buildHandoff("history-diverged", existingState.agySessionId);
   }
 
   // Helper to build a delta for `session/prompt`, upgrading to `handoff-new` via `systemPrompt.append`
@@ -245,35 +222,13 @@ export function planContextSync(
 
     const inlineCap = budget.inlineMaxChars;
     if (inlineCap !== undefined && fullDelta.length > inlineCap && budget.maxChars > inlineCap) {
-      const fullHandoff = serializeHistoryForAgy(priorMessages, {
-        maxChars: budget.maxChars,
-        tempStore: budget.tempStore,
-        mode: "handoff",
-      });
-      return {
-        kind: "handoff-new",
-        reason: "delta-overflow",
-        previousAgySessionId: existingState.agySessionId,
-        contextPrefix: fullHandoff,
-        currentMessage,
-        nextUserHashes,
-      };
+      return buildHandoff("delta-overflow", existingState.agySessionId);
     }
-
-    const contextPrefix =
-      inlineCap !== undefined && fullDelta.length > inlineCap
-        ? serializeHistoryForAgy(deltaMessages, {
-            maxChars: budget.maxChars,
-            inlineMaxChars: inlineCap,
-            tempStore: budget.tempStore,
-            mode: "delta",
-          })
-        : fullDelta;
 
     return {
       kind: "resume-delta",
       agySessionId: existingState.agySessionId,
-      contextPrefix,
+      contextPrefix: fullDelta,
       currentMessage,
       nextUserHashes,
     };
@@ -286,17 +241,20 @@ export function planContextSync(
     const lastSyncedUserIdx = priorUserEntries[synced.length - 1]!.index;
     const trailingAfterLastUser = priorMessages.slice(lastSyncedUserIdx + 1);
 
-    if (existingState.lastAssistantSignature && trailingAfterLastUser.length > 0) {
+    if (existingState.lastAssistantSignature !== undefined && trailingAfterLastUser.length > 0) {
       const assistantTexts = trailingAfterLastUser
         .map(extractAssistantText)
         .filter(Boolean)
         .join("\n");
       const currentSig = computeAssistantSignature(assistantTexts);
-      // If assistant reply exists and clearly differs from what agy emitted, pass it as a delta.
+      const prevSig = existingState.lastAssistantSignature;
+      // If assistant reply exists and clearly differs from what agy emitted (including when agy
+      // emitted no text at all on a tool-only turn), pass it as a delta.
       if (
         currentSig.length > 0 &&
-        !currentSig.startsWith(existingState.lastAssistantSignature.slice(0, 40)) &&
-        !existingState.lastAssistantSignature.startsWith(currentSig.slice(0, 40))
+        (prevSig.length === 0 ||
+          (!currentSig.startsWith(prevSig.slice(0, 40)) &&
+            !prevSig.startsWith(currentSig.slice(0, 40))))
       ) {
         return planDeltaOrUpgrade(trailingAfterLastUser);
       }

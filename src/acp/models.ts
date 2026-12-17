@@ -13,7 +13,8 @@ export interface DiscoveredModel {
 
 const DEFAULT_CONTEXT_LIMIT = 1_048_576;
 const DEFAULT_OUTPUT_LIMIT = 65_536;
-const KNOWN_THOUGHT_SUFFIXES = ["xhigh", "high", "medium", "low", "none", "minimal"] as const;
+const THOUGHT_VARIANT_ORDER = ["low", "medium", "high", "xhigh", "none", "minimal"] as const;
+const THOUGHT_SUFFIX_MATCH_ORDER = ["xhigh", "high", "medium", "low", "none", "minimal"] as const;
 
 /**
  * Parses `session/new` response (`configOptions` + `models.availableModels`) into structured models
@@ -68,7 +69,7 @@ export function parseDiscoveredModels(
       }
       if (item.modelId.startsWith(`${baseId}-`)) {
         const suffix = item.modelId.slice(baseId.length + 1);
-        if ((KNOWN_THOUGHT_SUFFIXES as readonly string[]).includes(suffix)) {
+        if ((THOUGHT_VARIANT_ORDER as readonly string[]).includes(suffix)) {
           matchedBase = baseId;
           matchedVariant = suffix;
           break;
@@ -81,8 +82,8 @@ export function parseDiscoveredModels(
         baseModels.get(matchedBase)!.variants.add(matchedVariant);
       }
     } else {
-      // Fallback if configOptions was absent
-      const suffixMatch = KNOWN_THOUGHT_SUFFIXES.find((s) => item.modelId.endsWith(`-${s}`));
+      // Fallback if configOptions was absent (`xhigh` checked before `high`)
+      const suffixMatch = THOUGHT_SUFFIX_MATCH_ORDER.find((s) => item.modelId.endsWith(`-${s}`));
       if (suffixMatch) {
         const baseId = item.modelId.slice(0, -(suffixMatch.length + 1));
         const cleanName = (item.name ?? baseId).replace(/\s*\([^)]+\)\s*$/, "").trim();
@@ -101,7 +102,6 @@ export function parseDiscoveredModels(
     }
   }
 
-  const variantOrder = ["low", "medium", "high", "xhigh", "none", "minimal"];
   const result: DiscoveredModel[] = [];
 
   for (const [id, info] of baseModels.entries()) {
@@ -109,8 +109,8 @@ export function parseDiscoveredModels(
       continue;
     }
     const orderedVariants = Array.from(info.variants).sort((a, b) => {
-      const ia = variantOrder.indexOf(a);
-      const ib = variantOrder.indexOf(b);
+      const ia = (THOUGHT_VARIANT_ORDER as readonly string[]).indexOf(a);
+      const ib = (THOUGHT_VARIANT_ORDER as readonly string[]).indexOf(b);
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
     const isClaude = id.toLowerCase().startsWith("claude");

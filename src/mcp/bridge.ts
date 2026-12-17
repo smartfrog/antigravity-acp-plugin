@@ -1,10 +1,11 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import type { McpServer } from "@agentclientprotocol/sdk";
+import { PLUGIN_VERSION } from "../config.js";
 
 /**
- * Tools that `agy` already implements natively. We exclude these from the OpenCode MCP bridge
- * so `agy` uses its own optimized filesystem/shell/search tools without confusion.
+ * Tools that `agy` already implements natively. Excluded from the OpenCode MCP bridge
+ * unless explicitly listed in `delegateTools`.
  */
 export const AGY_NATIVE_TOOLS = new Set([
   "read",
@@ -43,8 +44,8 @@ export function matchesGlobPattern(name: string, pattern: string): boolean {
 
 /**
  * Filters OpenCode session tools to remove `agy`'s native tools and any user-configured exclusions.
- * Tools explicitly listed in `delegateTools` (e.g. `shell`, `subagent`) are kept even if present
- * in `AGY_NATIVE_TOOLS` so OpenCode can execute them natively (enabling live streaming and Ctrl+B).
+ * Tools explicitly listed in `delegateTools` (e.g. `shell`, `subagent`) are kept so OpenCode can
+ * execute them natively (enabling live TUI streaming and `Ctrl+B` backgrounding).
  */
 export function filterBridgedTools(
   tools: Record<string, { description: string; input: Record<string, unknown> }>,
@@ -78,144 +79,178 @@ export function filterBridgedTools(
 interface JsonRpcRequest {
   jsonrpc?: string;
   id?: string | number | null;
-  method: string;
+  method?: string;
   params?: Record<string, unknown>;
 }
 
 interface SessionToolBinding {
-  readonly tools: BridgedToolDefinition[];
+  readonly tools: readonly BridgedToolDefinition[];
   readonly executor: BridgedToolExecutor;
 }
 
-const DEFAULT_BINDING_KEY = "__default__";
+const MAX_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
+
+class PayloadTooLargeError extends Error {}
+
+function sendJson(res: ServerResponse, status: number, body: unknown, close = false): void {
+  if (res.writableEnded) return;
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (close) headers.Connection = "close";
+  res.writeHead(status, headers);
+  res.end(JSON.stringify(body));
+}
+
+function rpcError(id: string | number | null, code: number, message: string) {
+  return { jsonrpc: "2.0", id, error: { code, message } };
+}
 
 /**
  * Lightweight local Streamable HTTP MCP server bound to 127.0.0.1 with an ephemeral bearer token.
- * Exposes OpenCode's tools to `agy acp` using `mcpCapabilities.http: true`
- * without spawning any child Node.js process.
- *
- * Supports per-session routing via `/mcp/:sessionID` so concurrent OpenCode sessions
- * (e.g. main session + subagents or multiple tabs) never overwrite each other's tool list
- * or executor context.
+ * Exposes OpenCode's tools to `agy acp` using `mcpCapabilities.http: true` with strict per-session
+ * routing via `/mcp/:sessionID`.
  */
 export class HttpMcpBridge {
   private server: Server | null = null;
   private port = 0;
+  private startPromise: Promise<void> | null = null;
+  private startGeneration = 0;
   private readonly token = randomBytes(24).toString("hex");
+  private readonly expectedAuthBuf = Buffer.from(`Bearer ${this.token}`, "utf8");
   private readonly bindings = new Map<string, SessionToolBinding>();
 
   updateTools(
-    tools: BridgedToolDefinition[],
+    tools: readonly BridgedToolDefinition[],
     executor: BridgedToolExecutor,
-    sessionID?: string,
+    sessionID: string,
   ): void {
-    const binding: SessionToolBinding = { tools, executor };
-    this.bindings.set(DEFAULT_BINDING_KEY, binding);
-    if (sessionID) {
-      this.bindings.set(sessionID, binding);
-    }
+    this.bindings.set(sessionID, { tools, executor });
   }
 
   removeSession(sessionID: string): void {
     this.bindings.delete(sessionID);
   }
 
-  get hasTools(): boolean {
-    for (const b of this.bindings.values()) {
-      if (b.tools.length > 0) return true;
-    }
-    return false;
-  }
-
   async ensureStarted(): Promise<void> {
     if (this.server && this.port > 0) return;
+    if (!this.startPromise) {
+      const gen = this.startGeneration;
+      this.startPromise = this.startInternal(gen).finally(() => {
+        this.startPromise = null;
+      });
+    }
+    await this.startPromise;
+  }
 
+  private async startInternal(gen: number): Promise<void> {
     const server = createServer((req, res) => {
-      void this.handleRequest(req, res);
+      void this.handleRequest(req, res).catch(() => {
+        sendJson(res, 500, { error: "Internal Server Error" });
+      });
     });
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", () => {
+        if (gen !== this.startGeneration) {
+          server.closeAllConnections?.();
+          server.close(() => reject(new Error("HTTP MCP bridge disposed during startup.")));
+          return;
+        }
         const addr = server.address();
         if (addr && typeof addr === "object") {
           this.port = addr.port;
           this.server = server;
           resolve();
         } else {
-          reject(new Error("Failed to bind HTTP MCP bridge port."));
+          server.close(() => reject(new Error("Failed to bind HTTP MCP bridge port.")));
         }
       });
     });
   }
 
-  toAcpMcpServer(sessionID?: string): McpServer | null {
-    const binding =
-      (sessionID ? this.bindings.get(sessionID) : undefined) ??
-      this.bindings.get(DEFAULT_BINDING_KEY);
+  private isAuthorized(header: string | undefined): boolean {
+    if (typeof header !== "string") return false;
+    const provided = Buffer.from(header, "utf8");
+    return (
+      provided.byteLength === this.expectedAuthBuf.byteLength &&
+      timingSafeEqual(provided, this.expectedAuthBuf)
+    );
+  }
+
+  toAcpMcpServer(sessionID: string): McpServer | null {
+    const binding = this.bindings.get(sessionID);
     if (!this.server || this.port === 0 || !binding || binding.tools.length === 0) return null;
-    const path = sessionID ? `/mcp/${encodeURIComponent(sessionID)}` : "/mcp";
     return {
       type: "http",
       name: "opencode",
-      url: `http://127.0.0.1:${this.port}${path}`,
+      url: `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(sessionID)}`,
       headers: [{ name: "Authorization", value: `Bearer ${this.token}` }],
     };
   }
 
   private resolveBinding(urlPath: string | undefined): SessionToolBinding | undefined {
-    if (urlPath) {
-      const clean = urlPath.split("?")[0] ?? "";
-      if (clean.startsWith("/mcp/")) {
-        const rawId = clean.slice("/mcp/".length);
-        if (rawId) {
-          try {
-            const decoded = decodeURIComponent(rawId);
-            const match = this.bindings.get(decoded);
-            if (match) return match;
-          } catch {
-            // Fall through to default binding.
-          }
-        }
-      }
+    const clean = (urlPath ?? "").split("?")[0] ?? "";
+    if (!clean.startsWith("/mcp/")) return undefined;
+    const rawId = clean.slice("/mcp/".length);
+    if (!rawId) return undefined;
+    try {
+      return this.bindings.get(decodeURIComponent(rawId));
+    } catch {
+      return undefined;
     }
-    return this.bindings.get(DEFAULT_BINDING_KEY);
   }
 
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (req.headers.authorization !== `Bearer ${this.token}`) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Unauthorized" }));
-      return;
-    }
-
-    if (req.method === "GET") {
-      // Optional SSE check — return 405 so client sticks to Streamable HTTP POST JSON-RPC.
-      res.writeHead(405, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Method Not Allowed" }));
+    if (!this.isAuthorized(req.headers.authorization)) {
+      sendJson(res, 401, { error: "Unauthorized" });
       return;
     }
 
     if (req.method !== "POST") {
-      res.writeHead(405);
-      res.end();
+      sendJson(res, 405, { error: "Method Not Allowed" });
       return;
     }
 
-    const bodyText = await readBody(req);
-    let rpc: JsonRpcRequest;
+    let bodyText: string;
     try {
-      rpc = JSON.parse(bodyText) as JsonRpcRequest;
-    } catch {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+      bodyText = await readBody(req, MAX_BODY_BYTES);
+    } catch (error) {
+      const tooLarge = error instanceof PayloadTooLargeError;
+      sendJson(
+        res,
+        tooLarge ? 413 : 400,
+        { error: error instanceof Error ? error.message : "Bad Request" },
+        tooLarge,
+      );
       return;
     }
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(bodyText);
+    } catch {
+      sendJson(res, 400, rpcError(null, -32700, "Parse error"));
+      return;
+    }
+
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      sendJson(res, 400, rpcError(null, -32600, "Invalid Request"));
+      return;
+    }
+
+    const rpc = parsed as JsonRpcRequest;
 
     // Notifications (no id) get 202 Accepted
     if (rpc.id === undefined) {
-      res.writeHead(202);
-      res.end();
+      if (!res.writableEnded) {
+        res.writeHead(202);
+        res.end();
+      }
+      return;
+    }
+
+    if (typeof rpc.method !== "string" || !rpc.method) {
+      sendJson(res, 400, rpcError(rpc.id, -32600, "Invalid Request"));
       return;
     }
 
@@ -229,22 +264,10 @@ export class HttpMcpBridge {
 
     try {
       const result = await this.dispatchRpc(rpc, binding, reqAbort.signal);
-      if (!res.writableEnded) {
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ jsonrpc: "2.0", id: rpc.id, result }));
-      }
+      sendJson(res, 200, { jsonrpc: "2.0", id: rpc.id, result });
     } catch (error) {
-      if (!res.writableEnded) {
-        const message = error instanceof Error ? error.message : String(error);
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            jsonrpc: "2.0",
-            id: rpc.id,
-            error: { code: -32603, message },
-          }),
-        );
-      }
+      const message = error instanceof Error ? error.message : String(error);
+      sendJson(res, 200, rpcError(rpc.id, -32603, message));
     }
   }
 
@@ -258,7 +281,7 @@ export class HttpMcpBridge {
         return {
           protocolVersion: "2025-03-26",
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: "opencode", version: "0.1.0" },
+          serverInfo: { name: "opencode", version: PLUGIN_VERSION },
         };
 
       case "ping":
@@ -275,9 +298,10 @@ export class HttpMcpBridge {
 
       case "tools/call": {
         const name = String(rpc.params?.name ?? "");
+        const rawArgs = rpc.params?.arguments;
         const args =
-          rpc.params?.arguments && typeof rpc.params.arguments === "object"
-            ? (rpc.params.arguments as Record<string, unknown>)
+          rawArgs && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+            ? (rawArgs as Record<string, unknown>)
             : {};
 
         if (!binding?.executor) {
@@ -316,21 +340,47 @@ export class HttpMcpBridge {
   }
 
   async dispose(): Promise<void> {
+    this.startGeneration += 1;
     this.bindings.clear();
     const server = this.server;
     this.server = null;
     this.port = 0;
     if (server) {
+      server.closeAllConnections?.();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   }
 }
 
-function readBody(req: IncomingMessage): Promise<string> {
+function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer) => chunks.push(chunk));
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
-    req.on("error", reject);
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > maxBytes) {
+        chunks.length = 0;
+        req.resume();
+        fail(new PayloadTooLargeError("Request body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks).toString("utf8"));
+    });
+    req.on("error", (err) => fail(err));
+    req.on("aborted", () => fail(new Error("Request aborted")));
   });
 }

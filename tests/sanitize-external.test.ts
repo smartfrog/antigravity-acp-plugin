@@ -426,4 +426,76 @@ describe("sanitizeMessagesForExternalProvider", () => {
       expect(exit._tag, `protocol ${target.name} failed: ${String(exit)}`).toBe("Success");
     }
   });
+
+  it("folds Antigravity tool parts stored with flattened native: { acpTool: true } metadata", () => {
+    const messages: ExternalHookMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: "call_flat_1",
+            name: "File src/index.ts",
+            input: { Path: "/tmp/index.ts" },
+            providerExecuted: true,
+            native: { acpTool: true },
+          },
+          {
+            type: "tool-result",
+            id: "call_flat_1",
+            name: "File src/index.ts",
+            result: { type: "text", value: "export default plugin;" },
+            providerExecuted: true,
+            native: { acpTool: true },
+          },
+        ],
+      },
+    ];
+
+    const changed = sanitizeMessagesForExternalProvider(messages, {
+      targetProviderID: "google-ai-plan",
+    });
+
+    expect(changed).toBe(true);
+    expect(messages[0]!.content).toHaveLength(1);
+    expect(messages[0]!.content[0]!.type).toBe("text");
+    expect(messages[0]!.content[0]!.text).toContain("[Antigravity tool: File src/index.ts]");
+    expect(messages[0]!.content[0]!.text).toContain("export default plugin;");
+  });
+
+  it("folds Antigravity tool parts arriving with flattened providerMetadata: { acpTool: true } (hook alias)", () => {
+    const messages: ExternalHookMessage[] = [
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            id: "call_flat_pm_1",
+            name: "File src/provider/turn-run.ts",
+            input: { Path: "/tmp/turn-run.ts" },
+            providerExecuted: true,
+            providerMetadata: { acpTool: true },
+          },
+          {
+            type: "tool-result",
+            id: "call_flat_pm_1",
+            name: "File src/provider/turn-run.ts",
+            result: { type: "text", value: "export class ActiveTurnRun {}" },
+            providerExecuted: true,
+            providerMetadata: { acpTool: true },
+          },
+        ],
+      },
+    ];
+
+    const changed = sanitizeMessagesForExternalProvider(messages, {
+      targetProviderID: "google-ai-plan",
+    });
+
+    expect(changed).toBe(true);
+    expect(messages[0]!.content).toHaveLength(1);
+    expect(messages[0]!.content[0]!.type).toBe("text");
+    expect(messages[0]!.content[0]!.text).toContain("[Antigravity tool: File src/provider/turn-run.ts]");
+    expect(messages[0]!.content[0]!.text).toContain("export class ActiveTurnRun {}");
+  });
 });

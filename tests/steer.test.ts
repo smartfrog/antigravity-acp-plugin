@@ -38,10 +38,6 @@ describe("SteerCoordinator", () => {
       type: "session.inbox.delivered",
       data: { sessionID: "s1", inboxID: "m1" },
     });
-    coord.handleEvent({
-      type: "session.step.started",
-      data: { sessionID: "s1", model: { providerID: "antigravity" } },
-    });
 
     vi.advanceTimersByTime(200);
     expect(changes).toEqual([]);
@@ -295,5 +291,182 @@ describe("SteerCoordinator", () => {
     ]);
 
     unregister();
+  });
+
+  it("clears stale pending steer IDs on session.revert.committed and session.idle (fork+revert regression)", () => {
+    vi.useFakeTimers();
+    const coord = createCoordinator(50);
+    const changes: boolean[] = [];
+
+    // Phantom inbox item enqueued on forked session before a revert commit drops it without cancel event
+    coord.handleEvent({
+      type: "session.inbox.enqueued",
+      data: { sessionID: "s-fork", inboxID: "phantom-1", item: { type: "user", delivery: "steer" } },
+    });
+    expect(coord.hasPendingSteer("s-fork")).toBe(true);
+
+    coord.handleEvent({
+      type: "session.revert.committed",
+      data: { sessionID: "s-fork" },
+    });
+    expect(coord.hasPendingSteer("s-fork")).toBe(false);
+
+    // Subsequent turn on the forked session must NOT self-cancel after debounce!
+    const unregister = coord.registerTurn("s-fork", {
+      onSteerStateChange: (pending) => changes.push(pending),
+    });
+    vi.advanceTimersByTime(200);
+    expect(changes).toEqual([]);
+    unregister();
+
+    // Same protection when `session.idle` arrives
+    coord.handleEvent({
+      type: "session.inbox.enqueued",
+      data: { sessionID: "s-fork", inboxID: "phantom-2", item: { type: "synthetic", delivery: "steer" } },
+    });
+    coord.handleEvent({
+      type: "session.idle",
+      data: { sessionID: "s-fork" },
+    });
+    expect(coord.hasPendingSteer("s-fork")).toBe(false);
+  });
+
+  it("fires onSessionDeleted and clears tracked inbox state on session.deleted", () => {
+    const deleted: string[] = [];
+    const coord = new SteerCoordinator({
+      debounceMs: 0,
+      onSessionDeleted: (sid) => deleted.push(sid),
+    });
+    coordinators.push(coord);
+
+    coord.handleEvent({
+      type: "session.inbox.enqueued",
+      data: { sessionID: "s-del", inboxID: "u-1", item: { type: "user", delivery: "steer" } },
+    });
+    expect(coord.hasPendingSteer("s-del")).toBe(true);
+
+    coord.handleEvent({
+      type: "session.deleted",
+      data: { sessionID: "s-del" },
+    });
+    expect(coord.hasPendingSteer("s-del")).toBe(false);
+    expect(deleted).toEqual(["s-del"]);
+  });
+
+  it("preserves valid config fields when an unknown or malformed key is present in opencode.json", () => {
+    const withTypo = resolveConfig({
+      models: "gemini",
+      handoffMaxTokens: 150_000,
+      forwardSystemPrompt: true,
+      unknownLegacyOption: "ignored",
+    });
+    expect(withTypo.models).toBe("gemini");
+    expect(withTypo.handoffMaxChars).toBe(600_000);
+    expect(withTypo.forwardSystemPrompt).toBe(true);
+
+    const withOneBadField = resolveConfig({
+      models: "gemini",
+      handoffMaxTokens: "not-a-number",
+      forwardSystemPrompt: true,
+    });
+    expect(withOneBadField.models).toBe("gemini");
+    expect(withOneBadField.forwardSystemPrompt).toBe(true);
+    expect(withOneBadField.handoffMaxChars).toBe(1_600_000);
+  });
+
+  it("resets notified active turns on SSE reconnect so stale notifications clear and new steers fire", async () => {
+    const coord = createCoordinator(0);
+    let attempts = 0;
+    const changes: Array<{ pending: boolean; user: boolean }> = [];
+    const unregister = coord.registerTurn("s-reconn", {
+      onSteerStateChange: (pending, user) => changes.push({ pending, user }),
+    });
+
+    coord.attachEventStream(({ signal }) => {
+      attempts += 1;
+      const attempt = attempts;
+      return {
+        async *[Symbol.asyncIterator]() {
+          if (attempt === 1) {
+            yield {
+              type: "session.inbox.enqueued",
+              data: {
+                sessionID: "s-reconn",
+                inboxID: "u-before-drop",
+                item: { type: "user", delivery: "steer" },
+              },
+            } as SteerInboxEvent;
+            throw new Error("SSE dropped mid-turn");
+          }
+          if (attempt === 2) {
+            yield {
+              type: "session.inbox.enqueued",
+              data: {
+                sessionID: "s-reconn",
+                inboxID: "u-after-reconn",
+                item: { type: "user", delivery: "steer" },
+              },
+            } as SteerInboxEvent;
+          }
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      };
+    });
+
+    await vi.waitFor(() => {
+      expect(attempts).toBeGreaterThanOrEqual(2);
+      expect(changes).toEqual([
+        { pending: true, user: true },
+        { pending: false, user: false },
+        { pending: true, user: true },
+      ]);
+    });
+    unregister();
+  });
+
+  it("subscribes only to lifecycle events and ignores inbox events when steerEnabled=false", async () => {
+    const subscribedTypes: string[][] = [];
+    const interrupted: string[] = [];
+    const deleted: string[] = [];
+    const coord = new SteerCoordinator({
+      steerEnabled: false,
+      debounceMs: 0,
+      onSessionInterrupted: (sid) => interrupted.push(sid),
+      onSessionDeleted: (sid) => deleted.push(sid),
+    });
+    coordinators.push(coord);
+
+    coord.attachEventStream(({ types, signal }) => {
+      subscribedTypes.push([...types]);
+      return {
+        async *[Symbol.asyncIterator]() {
+          await new Promise<void>((resolve) => {
+            if (signal.aborted) resolve();
+            else signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        },
+      };
+    });
+
+    await vi.waitFor(() => {
+      expect(subscribedTypes).toHaveLength(1);
+    });
+    expect(subscribedTypes[0]).toEqual(["session.execution.interrupted", "session.deleted"]);
+
+    // Inbox events are ignored when steerEnabled=false
+    coord.handleEvent({
+      type: "session.inbox.enqueued",
+      data: { sessionID: "s-no-steer", inboxID: "m1", item: { type: "user", delivery: "steer" } },
+    });
+    expect(coord.hasPendingSteer("s-no-steer")).toBe(false);
+
+    // Lifecycle callbacks still work
+    coord.handleEvent({ type: "session.execution.interrupted", data: { sessionID: "s-no-steer" } });
+    coord.handleEvent({ type: "session.deleted", data: { sessionID: "s-no-steer" } });
+    expect(interrupted).toEqual(["s-no-steer"]);
+    expect(deleted).toEqual(["s-no-steer"]);
   });
 });

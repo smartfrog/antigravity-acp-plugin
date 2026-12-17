@@ -1,70 +1,20 @@
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider";
-import type { SessionNotification } from "@agentclientprotocol/sdk";
+import {
+  formatAiSdkToolOutput,
+  safeJsonInput,
+  type FormattedToolOutcome,
+} from "../utils/text.js";
 import { hashUserMessage } from "./sync.js";
+import type { ActiveTurnRun } from "../provider/turn-run.js";
 
-export interface DelegatedToolOutcome {
-  readonly content: string;
-  readonly isError?: boolean;
-}
+export type DelegatedToolOutcome = FormattedToolOutcome;
 
 export interface PendingDelegatedCall {
   readonly callId: string;
   readonly toolName: string;
   readonly inputJson: string;
   readonly resolveMcp: (outcome: DelegatedToolOutcome) => void;
-  readonly signal: AbortSignal;
   settled: boolean;
-  cleanupAbort?: () => void;
-}
-
-export interface RawAcpUsageLike {
-  readonly inputTokens?: number;
-  readonly outputTokens?: number;
-  readonly totalTokens?: number;
-  readonly cachedReadTokens?: number;
-  readonly cachedWriteTokens?: number;
-  readonly thoughtTokens?: number;
-}
-
-export type PromptRunOutcome =
-  | { readonly ok: true; readonly stopReason?: string; readonly usage?: RawAcpUsageLike }
-  | { readonly ok: false; readonly error: unknown };
-
-export interface ActiveDelegatedRun {
-  readonly sessionID: string;
-  readonly agySessionId: string;
-  readonly cwd: string;
-  readonly modelId: string;
-  readonly thoughtLevel?: string;
-  readonly systemPromptHash?: string;
-  nextUserHashes: readonly string[];
-
-  readonly runAbortController: AbortController;
-  unsubscribeUpdates: () => void;
-  promptSettled: Promise<void>;
-
-  collectedAssistantText: string;
-  lastContextUsed?: number;
-  lastContextSize?: number;
-  sawAnyUpdate: boolean;
-  softYieldTriggered: boolean;
-  finalized: boolean;
-  promptOutcome?: PromptRunOutcome;
-
-  readonly bufferedUpdates: SessionNotification[];
-  readonly suppressedAcpToolIds: Set<string>;
-  readonly inFlightAcpTools: Set<string>;
-  readonly emittedAcpTools: Map<
-    string,
-    { name: string; inputJson: string; emittedResult: boolean }
-  >;
-
-  readonly queuedCalls: PendingDelegatedCall[];
-  readonly awaitingResults: Map<string, PendingDelegatedCall>;
-
-  onUpdate?: (notification: SessionNotification) => void;
-  onDelegatedCallsAvailable?: () => void;
-  onPromptSettled?: () => void;
 }
 
 export interface ExtractedDelegatedResults {
@@ -72,124 +22,93 @@ export interface ExtractedDelegatedResults {
   readonly trailingUserNotes: readonly string[];
 }
 
-/**
- * Formats an AI SDK v3 `LanguageModelV3ToolResultPart["output"]` value into plain text + error flag
- * suitable for returning to `agy` as an MCP `tools/call` response.
- */
-export function formatAiSdkToolOutput(output: unknown): DelegatedToolOutcome {
-  if (output == null) return { content: "" };
-  if (typeof output === "string") return { content: output };
+const NATIVE_ACP_TOOL_KINDS = new Set([
+  "execute",
+  "edit",
+  "delete",
+  "move",
+  "read",
+  "search",
+  "fetch",
+]);
 
-  if (typeof output === "object" && "type" in output) {
-    const typed = output as { type: string; value?: unknown; reason?: string };
-    switch (typed.type) {
-      case "text":
-        return { content: String(typed.value ?? "") };
-      case "error-text":
-        return { content: String(typed.value ?? "Tool failed"), isError: true };
-      case "json":
-        return { content: safeJsonStringify(typed.value) };
-      case "error-json":
-        return { content: safeJsonStringify(typed.value), isError: true };
-      case "execution-denied":
-        return {
-          content: typed.reason
-            ? `Tool execution denied: ${typed.reason}`
-            : "Tool execution denied by user.",
-          isError: true,
-        };
-      case "content":
-        if (Array.isArray(typed.value)) {
-          const pieces: string[] = [];
-          for (const item of typed.value) {
-            if (item && typeof item === "object") {
-              const obj = item as { type?: string; text?: string; mediaType?: string };
-              if (obj.type === "text" && typeof obj.text === "string") {
-                pieces.push(obj.text);
-              } else if (obj.type) {
-                pieces.push(`[${obj.type}${obj.mediaType ? ` (${obj.mediaType})` : ""}]`);
-              }
-            }
-          }
-          return { content: pieces.join("\n") };
-        }
-        break;
-      default:
-        break;
-    }
-  }
+const OPENCODE_MCP_SERVER_RE = /^opencode(?:_[0-9a-f]{6,16})?$/i;
+const OPENCODE_MCP_PREFIX_RE = /^(?:mcp[_-]+)?opencode(?:_[0-9a-f]{6,16})?[:/_-]+(\S+)/i;
 
-  return { content: safeJsonStringify(output) };
+function isOpenCodeMcpServerName(name: string): boolean {
+  return OPENCODE_MCP_SERVER_RE.test(name.trim());
 }
 
-function safeJsonStringify(value: unknown): string {
-  if (value === undefined || value === null) return "";
-  if (typeof value === "string") return value;
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
+function readMcpRawInput(rawInput: unknown): { serverName?: string; toolName?: string } {
+  if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) return {};
+  const obj = rawInput as Record<string, unknown>;
+  // Require explicit MCP ServerName/ToolName pairing so a native tool's arbitrary `server`
+  // argument can never masquerade as a bridged OpenCode MCP call.
+  const server = obj.ServerName ?? obj.serverName;
+  const tool = obj.ToolName ?? obj.toolName;
+  if (typeof server !== "string" || !server.trim() || typeof tool !== "string" || !tool.trim()) {
+    return {};
   }
+  return { serverName: server.trim(), toolName: tool.trim() };
 }
 
 /**
- * Computes deterministic hashes for every `user` message in a prompt (matching `sync.ts`).
+ * Returns true if an ACP tool call (from `session/request_permission`) targets our bridged
+ * `opencode` MCP server (including `agy`'s per-session suffixed `opencode_<hash>` names).
+ *
+ * Strictly rejects native filesystem/execute kinds and requires start-anchored prefixes so
+ * native tool titles mentioning `opencode` in a file path (e.g. `Edit opencode.json`) never match.
  */
-export function collectPromptUserHashes(prompt: LanguageModelV3Prompt): string[] {
-  const hashes: string[] = [];
-  for (const msg of prompt) {
-    if (msg.role === "user") {
-      hashes.push(hashUserMessage(msg));
-    }
+export function isOpenCodeMcpToolCall(update: {
+  kind?: string | null;
+  title?: string | null;
+  rawInput?: unknown;
+}): boolean {
+  if (typeof update.kind === "string" && NATIVE_ACP_TOOL_KINDS.has(update.kind.toLowerCase())) {
+    return false;
   }
-  return hashes;
+  const { serverName } = readMcpRawInput(update.rawInput);
+  if (serverName) {
+    return isOpenCodeMcpServerName(serverName);
+  }
+  const title = typeof update.title === "string" ? update.title.trim() : "";
+  return OPENCODE_MCP_PREFIX_RE.test(title);
 }
 
 /**
  * Checks whether an ACP `tool_call` notification from `agy` represents one of our delegated
- * OpenCode MCP tools (e.g. `opencode:shell`, `mcp__opencode__shell`, or lazy `call_mcp_tool`
- * targeting ServerName="opencode", ToolName="shell") so we can suppress the duplicate
- * `providerExecuted: true` widget and let OpenCode render its own native client-executed widget.
+ * OpenCode MCP tools (`shell`, `subagent`, etc.) so we can suppress the duplicate
+ * `providerExecuted: true` widget and let OpenCode render its native client-executed widget.
  */
 export function isDelegatedAcpToolNotification(
-  update: { title?: string | null; rawInput?: unknown },
+  update: { kind?: string | null; title?: string | null; rawInput?: unknown },
   delegatedToolNamesLower: ReadonlySet<string>,
 ): boolean {
   if (delegatedToolNamesLower.size === 0) return false;
-
-  // 1. Check `call_mcp_tool` structured input: { ServerName: "opencode", ToolName: "shell", ... }
-  if (update.rawInput && typeof update.rawInput === "object") {
-    const obj = update.rawInput as Record<string, unknown>;
-    const serverName = obj.ServerName ?? obj.serverName ?? obj.server;
-    const toolName = obj.ToolName ?? obj.toolName ?? obj.tool ?? obj.name;
-    if (
-      typeof serverName === "string" &&
-      serverName.toLowerCase() === "opencode" &&
-      typeof toolName === "string" &&
-      delegatedToolNamesLower.has(toolName.toLowerCase())
-    ) {
-      return true;
-    }
+  if (typeof update.kind === "string" && NATIVE_ACP_TOOL_KINDS.has(update.kind.toLowerCase())) {
+    return false;
   }
 
-  // 2. Check ACP tool title (`shell`, `opencode:shell`, `mcp__opencode__shell`, `opencode/shell`, etc.)
+  const { serverName, toolName } = readMcpRawInput(update.rawInput);
+  if (serverName) {
+    if (!isOpenCodeMcpServerName(serverName)) return false;
+    return Boolean(toolName && delegatedToolNamesLower.has(toolName.toLowerCase()));
+  }
+
   const title = typeof update.title === "string" ? update.title.trim().toLowerCase() : "";
   if (!title) return false;
 
   if (delegatedToolNamesLower.has(title)) return true;
 
-  for (const name of delegatedToolNamesLower) {
-    if (
-      title === `opencode:${name}` ||
-      title === `opencode/${name}` ||
-      title === `opencode.${name}` ||
-      title === `opencode_${name}` ||
-      title === `mcp__opencode__${name}` ||
-      title === `mcp_opencode_${name}` ||
-      title.startsWith(`opencode:${name} `) ||
-      title.startsWith(`opencode/${name} `) ||
-      title.startsWith(`mcp__opencode__${name} `)
-    ) {
+  const prefixMatch = OPENCODE_MCP_PREFIX_RE.exec(title);
+  if (prefixMatch?.[1] && delegatedToolNamesLower.has(prefixMatch[1].toLowerCase())) {
+    return true;
+  }
+
+  if (title.startsWith("mcp tool ")) {
+    const rest = title.slice("mcp tool ".length);
+    const name = rest.split(/\s+/)[0] ?? "";
+    if (delegatedToolNamesLower.has(name)) {
       return true;
     }
   }
@@ -201,17 +120,13 @@ export function isDelegatedAcpToolNotification(
  * Scans the tail of an OpenCode `LanguageModelV3Prompt` to extract `role: "tool"` results
  * answering any of `awaitingCallIds`, plus any trailing `role: "user"` messages injected
  * right after the tool (such as OpenCode's `Ctrl+B` background notice or a mid-tool steer).
- *
- * Returns `null` if none of `awaitingCallIds` appear after the matching assistant message
- * (indicating the previous delegated turn was aborted/reverted and must not be resumed).
  */
 export function extractDelegatedToolResults(
   prompt: LanguageModelV3Prompt,
-  awaitingCallIds: ReadonlySet<string>,
+  awaitingCallIds: { readonly size: number; has(key: string): boolean },
 ): ExtractedDelegatedResults | null {
   if (awaitingCallIds.size === 0) return null;
 
-  // Find the most recent assistant message that contains one of our delegated toolCallIds.
   let assistantIdx = -1;
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i]!;
@@ -223,8 +138,6 @@ export function extractDelegatedToolResults(
         assistantIdx = i;
         break;
       }
-      // If we hit a newer assistant message that does not contain our awaited calls,
-      // the conversation has already moved past our suspended turn.
       return null;
     }
   }
@@ -247,6 +160,9 @@ export function extractDelegatedToolResults(
       for (const part of msg.content) {
         if (part.type === "text" && part.text.trim()) {
           texts.push(part.text.trim());
+        } else if (part.type === "file") {
+          const label = part.filename ?? part.mediaType ?? "attachment";
+          texts.push(`[Attached file: ${label}]`);
         }
       }
       if (texts.length > 0) {
@@ -260,47 +176,81 @@ export function extractDelegatedToolResults(
 }
 
 /**
- * Coordinates delegated client-executed tools (`shell`, `subagent`, etc.) between:
- * - `HttpMcpBridge` (which receives `tools/call` from `agy` and awaits its HTTP response), and
- * - `AntigravityLanguageModel.doStream()` (which yields `{ type: "tool-call", providerExecuted: false }`
- *   to OpenCode's native `SessionRunner`, then resolves the suspended MCP response on the next
- *   `doStream()` hop with OpenCode's `role: "tool"` result — enabling native live output and `Ctrl+B`).
+ * Tracks active ACP turns (by OpenCode `sessionID` and ACP `agySessionId`) and coordinates
+ * delegated client-executed tools (`shell`, `subagent`, etc.) between `HttpMcpBridge` and
+ * `AntigravityLanguageModel.doStream()`.
  */
 export class DelegatedToolCoordinator {
-  private readonly activeRuns = new Map<string, ActiveDelegatedRun>();
+  private readonly activeBySession = new Map<string, ActiveTurnRun>();
   private callCounter = 0;
 
-  getRun(sessionID: string): ActiveDelegatedRun | undefined {
-    return this.activeRuns.get(sessionID);
+  getRun(sessionID: string): ActiveTurnRun | undefined {
+    return this.activeBySession.get(sessionID);
   }
 
   hasActiveRun(sessionID: string): boolean {
-    const run = this.activeRuns.get(sessionID);
+    const run = this.activeBySession.get(sessionID);
     return run !== undefined && !run.finalized;
   }
 
   /**
-   * Scans the tail of `prompt` for `role: "tool"` results whose `toolCallId` matches one of
-   * our globally unique suspended delegated calls (`oc-del-*`), returning the owning `sessionID`.
+   * Resolves the owning OpenCode `sessionID` for an incoming ACP `session/request_permission`.
+   * Never cross-routes to another concurrent session when `agySessionId` is provided.
+   */
+  getSessionIdForAgySession(agySessionId?: string): string | undefined {
+    if (agySessionId) {
+      for (const run of this.activeBySession.values()) {
+        if (!run.finalized && run.agySessionId === agySessionId) {
+          return run.sessionID;
+        }
+      }
+      return undefined;
+    }
+    let only: ActiveTurnRun | undefined;
+    for (const run of this.activeBySession.values()) {
+      if (run.finalized) continue;
+      if (only) return undefined;
+      only = run;
+    }
+    return only?.sessionID;
+  }
+
+  /**
+   * Finds the owning `sessionID` for a prompt returning results to a suspended delegated call.
    */
   findSessionByAwaitingToolResults(prompt: LanguageModelV3Prompt): string | undefined {
-    for (const [sessionID, run] of this.activeRuns.entries()) {
+    for (const [sessionID, run] of this.activeBySession.entries()) {
       if (run.finalized || run.awaitingResults.size === 0) continue;
-      const extracted = extractDelegatedToolResults(prompt, new Set(run.awaitingResults.keys()));
-      if (extracted) {
+      if (extractDelegatedToolResults(prompt, run.awaitingResults)) {
         return sessionID;
       }
     }
     return undefined;
   }
 
-  registerRun(run: ActiveDelegatedRun): void {
-    this.activeRuns.set(run.sessionID, run);
+  registerRun(run: ActiveTurnRun): void {
+    // Evict and abort any superseded unfinalized run on the same OpenCode or ACP session
+    // (guards against concurrent doStream() calls racing past pre-prompt awaits).
+    const stale: ActiveTurnRun[] = [];
+    for (const existing of this.activeBySession.values()) {
+      if (
+        existing !== run &&
+        !existing.finalized &&
+        (existing.sessionID === run.sessionID || existing.agySessionId === run.agySessionId)
+      ) {
+        stale.push(existing);
+      }
+    }
+    for (const prev of stale) {
+      this.removeRun(prev);
+      void prev.forceAbort("Superseded by a newer Antigravity turn on the same session.");
+    }
+    this.activeBySession.set(run.sessionID, run);
   }
 
-  removeRun(sessionID: string, run: ActiveDelegatedRun): void {
-    if (this.activeRuns.get(sessionID) === run) {
-      this.activeRuns.delete(sessionID);
+  removeRun(run: ActiveTurnRun): void {
+    if (this.activeBySession.get(run.sessionID) === run) {
+      this.activeBySession.delete(run.sessionID);
     }
   }
 
@@ -315,8 +265,8 @@ export class DelegatedToolCoordinator {
     args: Record<string, unknown>,
     signal: AbortSignal,
   ): Promise<DelegatedToolOutcome> {
-    const run = this.activeRuns.get(sessionID);
-    if (!run || run.finalized) {
+    const run = this.activeBySession.get(sessionID);
+    if (!run || !run.canAcceptDelegatedCalls) {
       return Promise.resolve({
         content: `No active Antigravity turn to delegate tool "${toolName}".`,
         isError: true,
@@ -331,32 +281,11 @@ export class DelegatedToolCoordinator {
     }
 
     const callId = `oc-del-${++this.callCounter}-${Date.now().toString(36)}`;
-    let inputJson = "{}";
-    try {
-      inputJson = JSON.stringify(args ?? {});
-    } catch {
-      inputJson = "{}";
-    }
+    const inputJson = safeJsonInput(args);
 
     return new Promise<DelegatedToolOutcome>((resolve) => {
-      const pending: PendingDelegatedCall = {
-        callId,
-        toolName,
-        inputJson,
-        signal,
-        settled: false,
-        resolveMcp: (outcome) => {
-          if (pending.settled) return;
-          pending.settled = true;
-          pending.cleanupAbort?.();
-          pending.cleanupAbort = undefined;
-          resolve(outcome);
-        },
-      };
-
       const onAbort = () => {
         if (pending.settled) return;
-        // Remove from queues so we don't emit an already-timed-out MCP request.
         const qIdx = run.queuedCalls.indexOf(pending);
         if (qIdx >= 0) run.queuedCalls.splice(qIdx, 1);
         run.awaitingResults.delete(callId);
@@ -368,36 +297,43 @@ export class DelegatedToolCoordinator {
         });
       };
 
-      signal.addEventListener("abort", onAbort, { once: true });
-      pending.cleanupAbort = () => {
-        signal.removeEventListener("abort", onAbort);
+      const pending: PendingDelegatedCall = {
+        callId,
+        toolName,
+        inputJson,
+        settled: false,
+        resolveMcp: (outcome) => {
+          if (pending.settled) return;
+          pending.settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(outcome);
+        },
       };
 
-      run.queuedCalls.push(pending);
-      run.onDelegatedCallsAvailable?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+      run.enqueueDelegatedCall(pending);
     });
   }
 
   /**
-   * Resolves all pending delegated tool calls on `run` matching `extracted.matched` and returns
-   * `true` if `run` should resume streaming. Appends any trailing user/synthetic notices (e.g.
-   * OpenCode's `Ctrl+B` background notification) to the last resolved MCP tool response so
-   * `agy` sees them immediately.
+   * Resolves all pending delegated tool calls on `run` matching `extracted.matched` and appends
+   * any trailing user/synthetic notices (e.g. OpenCode's `Ctrl+B` notice) to the last response.
    */
   resolveAwaitedCalls(
-    run: ActiveDelegatedRun,
+    run: ActiveTurnRun,
     extracted: ExtractedDelegatedResults,
     updatedPrompt: LanguageModelV3Prompt,
   ): void {
-    run.nextUserHashes = collectPromptUserHashes(updatedPrompt);
+    const entries = [...run.awaitingResults.entries()];
+    run.awaitingResults.clear();
+    if (entries.length === 0) return;
+
+    run.nextUserHashes = updatedPrompt.filter((m) => m.role === "user").map(hashUserMessage);
 
     const trailingNoteBlock =
       extracted.trailingUserNotes.length > 0
         ? `\n\n[OpenCode session notice]\n${extracted.trailingUserNotes.join("\n\n")}`
         : "";
-
-    const entries = [...run.awaitingResults.entries()];
-    run.awaitingResults.clear();
 
     for (let i = 0; i < entries.length; i++) {
       const [callId, pending] = entries[i]!;
@@ -405,7 +341,8 @@ export class DelegatedToolCoordinator {
       const isLast = i === entries.length - 1;
       if (outcome) {
         pending.resolveMcp({
-          content: isLast && trailingNoteBlock ? `${outcome.content}${trailingNoteBlock}` : outcome.content,
+          content:
+            isLast && trailingNoteBlock ? `${outcome.content}${trailingNoteBlock}` : outcome.content,
           isError: outcome.isError,
         });
       } else {
@@ -419,47 +356,18 @@ export class DelegatedToolCoordinator {
     }
   }
 
-  /**
-   * Cleanly aborts an orphaned or cancelled suspended run: resolves every suspended MCP call
-   * with an error, signals `session/cancel` via `runAbortController`, and awaits settlement
-   * with a bounded timeout.
-   */
   async abortRun(
     sessionID: string,
     reason = "Delegated tool execution was cancelled before returning to Antigravity.",
     settleTimeoutMs = 3_000,
   ): Promise<void> {
-    const run = this.activeRuns.get(sessionID);
-    if (!run) return;
-    this.activeRuns.delete(sessionID);
-    run.finalized = true;
-    run.onUpdate = undefined;
-    run.onDelegatedCallsAvailable = undefined;
-    run.onPromptSettled = undefined;
-    run.unsubscribeUpdates();
-
-    for (const pending of run.queuedCalls.splice(0)) {
-      pending.resolveMcp({ content: reason, isError: true });
-    }
-    for (const pending of run.awaitingResults.values()) {
-      pending.resolveMcp({ content: reason, isError: true });
-    }
-    run.awaitingResults.clear();
-
-    if (!run.promptOutcome) {
-      run.runAbortController.abort();
-      await Promise.race([
-        run.promptSettled.catch(() => {}),
-        new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, settleTimeoutMs);
-          timer.unref?.();
-        }),
-      ]);
-    }
+    const run = this.activeBySession.get(sessionID);
+    if (!run || run.finalized) return;
+    await run.forceAbort(reason, settleTimeoutMs);
   }
 
   async dispose(): Promise<void> {
-    const sessionIds = [...this.activeRuns.keys()];
+    const sessionIds = [...this.activeBySession.keys()];
     await Promise.all(
       sessionIds.map((id) =>
         this.abortRun(id, "Antigravity ACP plugin is shutting down.", 1_000),

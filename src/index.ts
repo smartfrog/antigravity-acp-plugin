@@ -1,4 +1,5 @@
 import { Plugin } from "@opencode/plugin";
+import type { Session } from "@opencode/schema/session";
 import type { LanguageModelV3CallOptions } from "@ai-sdk/provider";
 import type { McpServer } from "@agentclientprotocol/sdk";
 import type { Schema } from "effect";
@@ -22,10 +23,7 @@ import {
   type SessionStateStore,
   type SessionTurnMetadata,
 } from "./provider/language-model.js";
-import {
-  handleAcpPermissionRequest,
-  type ActiveTurnPermissionContext,
-} from "./provider/permissions.js";
+import { handleAcpPermissionRequest } from "./provider/permissions.js";
 
 const MODELS_CACHE_KEY = "antigravity-acp:models:v1";
 const SESSION_KEY_PREFIX = "antigravity-acp:session:";
@@ -50,13 +48,38 @@ function buildDefaultToolsPrompt(delegatedShellTool?: string): string {
 
 function createStorageBackedSessionStore(context: Plugin.Context): SessionStateStore {
   const memoryCache = new Map<string, SyncedSessionState>();
+  const versions = new Map<string, number>();
+  const writeChains = new Map<string, Promise<void>>();
+
+  const bumpVersion = (sessionID: string) => {
+    versions.set(sessionID, (versions.get(sessionID) ?? 0) + 1);
+  };
+
+  // Serialize persistent storage writes/deletes per sessionID so an earlier slow `set()`
+  // can never overwrite a subsequent `set()` or resurrect a `remove()` across restarts.
+  const enqueuePersist = (sessionID: string, op: () => Promise<void>): Promise<void> => {
+    const prev = writeChains.get(sessionID) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(op).catch(() => {});
+    writeChains.set(sessionID, next);
+    void next.finally(() => {
+      if (writeChains.get(sessionID) === next) {
+        writeChains.delete(sessionID);
+      }
+    });
+    return next;
+  };
 
   return {
     async get(sessionID: string): Promise<SyncedSessionState | undefined> {
       const mem = memoryCache.get(sessionID);
       if (mem) return mem;
+      const startVersion = versions.get(sessionID) ?? 0;
       try {
         const raw = await context.storage.get(`${SESSION_KEY_PREFIX}${sessionID}`);
+        // If `set()` or `remove()` ran while awaiting storage, always trust the newer cache state.
+        if ((versions.get(sessionID) ?? 0) !== startVersion) {
+          return memoryCache.get(sessionID);
+        }
         if (raw && typeof raw === "object" && "agySessionId" in raw) {
           const state = raw as unknown as SyncedSessionState;
           memoryCache.set(sessionID, state);
@@ -65,28 +88,26 @@ function createStorageBackedSessionStore(context: Plugin.Context): SessionStateS
       } catch {
         // Ignore storage read errors
       }
-      return undefined;
+      return memoryCache.get(sessionID);
     },
 
     async set(sessionID: string, state: SyncedSessionState): Promise<void> {
+      bumpVersion(sessionID);
       memoryCache.set(sessionID, state);
-      try {
+      await enqueuePersist(sessionID, async () => {
         await context.storage.set(
           `${SESSION_KEY_PREFIX}${sessionID}`,
           state as unknown as Schema.Json,
         );
-      } catch {
-        // Ignore storage write errors
-      }
+      });
     },
 
     async remove(sessionID: string): Promise<void> {
+      bumpVersion(sessionID);
       memoryCache.delete(sessionID);
-      try {
+      await enqueuePersist(sessionID, async () => {
         await context.storage.remove(`${SESSION_KEY_PREFIX}${sessionID}`);
-      } catch {
-        // Ignore storage delete errors
-      }
+      });
     },
   };
 }
@@ -100,51 +121,48 @@ export const antigravityAcpPlugin = Plugin.define({
     const tempStore = new TempAttachmentStore();
     const mcpBridge = new HttpMcpBridge();
     const stateStore = createStorageBackedSessionStore(context);
-    const delegatedToolNamesLower = new Set(config.delegateTools.map((t) => t.toLowerCase()));
-    const delegatedCoordinator =
-      config.tools && delegatedToolNamesLower.size > 0
-        ? new DelegatedToolCoordinator()
-        : undefined;
-
-    const needsEventStream = config.steer || delegatedCoordinator !== undefined;
-    const steerCoordinator = needsEventStream
-      ? new SteerCoordinator({
-          onSessionInterrupted: (sessionID) => {
-            if (delegatedCoordinator?.hasActiveRun(sessionID)) {
-              void delegatedCoordinator.abortRun(sessionID, "Session execution was interrupted by user.");
-            }
-          },
-        })
-      : undefined;
-
-    if (steerCoordinator) {
-      steerCoordinator.attachEventStream(({ types, signal }) =>
-        context.event.subscribe({
-          types: [...types],
-          signal,
-        }) as AsyncIterable<SteerInboxEvent>,
-      );
-    }
-
-    // Tracks per-session metadata captured from `session.hook("context")` right before `doStream`
-    // without cross-session races when parent + subagent sessions run concurrently.
+    const delegatedToolNamesLower = new Set(config.delegateTools);
+    const delegatedCoordinator = new DelegatedToolCoordinator();
     const turnContextRegistry = new TurnContextRegistry();
-    const permissionCtxByAgySession = new Map<string, ActiveTurnPermissionContext>();
+    let mcpCallSeq = 0;
 
-    // Route ACP permission requests to OpenCode's permission rules using the exact ACP `sessionId`.
-    acpClient.setPermissionHandler(async (params) => {
-      const turnCtx =
-        (params.sessionId ? permissionCtxByAgySession.get(params.sessionId) : undefined) ??
-        (permissionCtxByAgySession.size === 1
-          ? permissionCtxByAgySession.values().next().value
-          : undefined);
-      return handleAcpPermissionRequest(params, context.permission, turnCtx);
+    const steerCoordinator = new SteerCoordinator({
+      steerEnabled: config.steer,
+      onSessionInterrupted: (sessionID) => {
+        void delegatedCoordinator.abortRun(sessionID, "Session execution was interrupted by user.");
+      },
+      onSessionDeleted: (sessionID) => {
+        mcpBridge.removeSession(sessionID);
+        turnContextRegistry.removeSession(sessionID);
+        void delegatedCoordinator.abortRun(sessionID, "Session was deleted.");
+        void stateStore
+          .get(sessionID)
+          .then((saved) => (saved?.agySessionId ? acpClient.closeSession(saved.agySessionId) : undefined))
+          .catch(() => {})
+          .finally(() => stateStore.remove(sessionID));
+      },
     });
 
-    // Load cached models or discover from `agy acp` once.
+    steerCoordinator.attachEventStream(({ types, signal }) =>
+      context.event.subscribe({
+        types: [...types],
+        signal,
+      }) as AsyncIterable<SteerInboxEvent>,
+    );
+
+    // Route ACP permission requests strictly to the active run owning `params.sessionId`.
+    acpClient.setPermissionHandler(async (params) => {
+      const ownerSessionID = delegatedCoordinator.getSessionIdForAgySession(params.sessionId) as
+        | Session.ID
+        | undefined;
+      return handleAcpPermissionRequest(params, context.permission, ownerSessionID);
+    });
+
+    // Load cached models (keyed by `config.models`) or discover from `agy acp` once.
+    const modelsCacheKey = `${MODELS_CACHE_KEY}:${config.models}`;
     let discoveredModels: DiscoveredModel[] = [];
     try {
-      const cached = await context.storage.get(MODELS_CACHE_KEY);
+      const cached = await context.storage.get(modelsCacheKey);
       if (Array.isArray(cached) && cached.length > 0) {
         discoveredModels = cached as unknown as DiscoveredModel[];
       }
@@ -157,7 +175,7 @@ export const antigravityAcpPlugin = Plugin.define({
         discoveredModels = await discoverModelsFromAgy(acpClient, cwd, config);
         if (discoveredModels.length > 0) {
           await context.storage.set(
-            MODELS_CACHE_KEY,
+            modelsCacheKey,
             discoveredModels as unknown as Schema.Json,
           );
         }
@@ -172,43 +190,59 @@ export const antigravityAcpPlugin = Plugin.define({
       editor.add(reg);
     });
 
-    // 2. Capture sessionID, agent, variant, and available OpenCode tools right before each turn.
+    // 2. Capture sessionID, agent, variant, and pre-filtered OpenCode tools right before each turn.
     await context.session.hook(
       "context",
       (event) => {
-        const info = {
+        const rawTools = event.tools as Record<
+          string,
+          { description: string; input: Record<string, unknown> }
+        >;
+        const bridgedTools = config.tools
+          ? filterBridgedTools(rawTools, config.excludeTools, config.delegateTools)
+          : [];
+        turnContextRegistry.recordContext({
           sessionID: event.sessionID,
           agent: event.agent,
           variant: event.model.variant,
-          tools: event.tools as Record<
-            string,
-            { description: string; input: Record<string, unknown> }
-          >,
-        };
-        turnContextRegistry.recordContext(info, event.messages as ReadonlyArray<Record<string, unknown>>);
+          bridgedTools,
+        });
 
-        // Pass sessionID, agent, and variant cleanly through `event.options` into `LanguageModelV3.doStream`
-        // under both `TURN_OPTIONS_KEY` and `PROVIDER_ID` so extraction succeeds regardless of how
-        // OpenCode namespaces `providerOptions`.
-        const turnTag = {
+        // OpenCode has already drained every deliverable steer item for this turn before calling
+        // `session.hook("context")`; clear any stale pre-turn IDs (e.g. left over from fork+revert).
+        steerCoordinator.clearSessionPendingSteer(event.sessionID);
+
+        event.options[TURN_OPTIONS_KEY] = {
           sessionID: event.sessionID,
           agent: event.agent,
           ...(event.model.variant ? { thoughtLevel: event.model.variant } : {}),
-        };
-        event.options[TURN_OPTIONS_KEY] = turnTag;
-        const existing = (event.options[PROVIDER_ID] as Record<string, unknown> | undefined) ?? {};
-        event.options[PROVIDER_ID] = {
-          ...existing,
-          ...turnTag,
         };
       },
       { providerID: PROVIDER_ID },
     );
 
+    // 2b. Tag auxiliary `compaction` and `generate` calls as isolated so they never fall back to
+    //     `lastContext`, abort a live session, inherit primary MCP tools, or clobber `stateStore`.
+    for (const auxHook of ["compaction", "generate"] as const) {
+      await context.session.hook(
+        auxHook,
+        (event) => {
+          event.options[TURN_OPTIONS_KEY] = {
+            sessionID: event.sessionID,
+            agent: event.agent,
+            ...(event.model.variant ? { thoughtLevel: event.model.variant } : {}),
+            auxiliary: true,
+          };
+        },
+        { providerID: PROVIDER_ID },
+      );
+    }
+
     // 3. Keep titles local to avoid burning Antigravity quota on auxiliary requests.
     await context.session.hook(
       "title",
       (event) => {
+        event.options[TURN_OPTIONS_KEY] = { sessionID: event.sessionID, auxiliary: true };
         const firstUser = event.messages.find((m) => m.role === "user");
         if (firstUser) {
           const textPart = firstUser.content.find(
@@ -235,13 +269,10 @@ export const antigravityAcpPlugin = Plugin.define({
 
     // 4b. Fold Antigravity's provider-executed tool history into plain assistant text whenever
     //     another provider runs in the same session (primary turn, compaction, generate, title).
-    //     OpenCode persists `providerExecuted: true` tool parts inside assistant messages, which
-    //     `google-interactions`, `gemini`, `openai-chat`, `bedrock-converse`, `mistral-chat`,
-    //     `cohere-chat`, and `anthropic-messages` reject on cross-provider handoff.
     for (const hookName of ["context", "compaction", "generate", "title"] as const) {
       await context.session.hook(hookName, async (event) => {
         if (event.model.providerID === PROVIDER_ID) return;
-        if (hookName === "context" && delegatedCoordinator?.hasActiveRun(event.sessionID)) {
+        if (hookName === "context" && delegatedCoordinator.hasActiveRun(event.sessionID)) {
           await delegatedCoordinator.abortRun(
             event.sessionID,
             "Session switched to another provider.",
@@ -275,27 +306,28 @@ export const antigravityAcpPlugin = Plugin.define({
           stateStore,
           tempStore,
           getTurnMetadata: (callOptions: LanguageModelV3CallOptions): SessionTurnMetadata => {
-            const delegatedHint = delegatedCoordinator?.findSessionByAwaitingToolResults(
-              callOptions.prompt,
+            const resolved = turnContextRegistry.resolve(callOptions, () =>
+              delegatedCoordinator.findSessionByAwaitingToolResults(callOptions.prompt),
             );
-            const resolved = turnContextRegistry.resolve(callOptions, delegatedHint);
             return {
               sessionID: resolved.sessionID,
               agent: resolved.agent,
               variant: resolved.variant,
+              auxiliary: resolved.auxiliary,
               cwd,
             };
           },
           getMcpServers: async (sessionID: string): Promise<McpServer[]> => {
-            if (!config.tools) return [];
+            if (!config.tools) {
+              mcpBridge.removeSession(sessionID);
+              return [];
+            }
             const cached = turnContextRegistry.getBySessionId(sessionID);
-            if (!cached) return [];
-            const bridged = filterBridgedTools(
-              cached.tools,
-              config.excludeTools,
-              config.delegateTools,
-            );
-            if (bridged.length === 0) return [];
+            const bridged = cached?.bridgedTools ?? [];
+            if (!cached || bridged.length === 0) {
+              mcpBridge.removeSession(sessionID);
+              return [];
+            }
             const bridgedNamesLower = new Set(bridged.map((t) => t.name.toLowerCase()));
 
             mcpBridge.updateTools(
@@ -308,12 +340,32 @@ export const antigravityAcpPlugin = Plugin.define({
                     isError: true,
                   };
                 }
-                if (
-                  delegatedCoordinator &&
-                  delegatedToolNamesLower.has(lower) &&
-                  delegatedCoordinator.hasActiveRun(sessionID)
-                ) {
+                // Always route configured delegated tools through `delegatedCoordinator` so a late
+                // MCP call on a cancelled/finalized turn is rejected instead of running directly.
+                if (delegatedToolNamesLower.has(lower)) {
                   return delegatedCoordinator.delegateToolCall(sessionID, toolName, args, signal);
+                }
+
+                if (!delegatedCoordinator.hasActiveRun(sessionID)) {
+                  return {
+                    content: `No active Antigravity turn to execute tool "${toolName}".`,
+                    isError: true,
+                  };
+                }
+
+                // Enforce OpenCode permissions before directly executing non-delegated bridged tools.
+                try {
+                  await context.permission.assert({
+                    sessionID: sessionID as never,
+                    action: toolName,
+                    resources: [toolName],
+                    metadata: { source: "antigravity-acp-mcp", tool: toolName },
+                  } as never);
+                } catch {
+                  return {
+                    content: `Permission denied for tool "${toolName}".`,
+                    isError: true,
+                  };
                 }
 
                 const allTools = await context.tool.list();
@@ -325,7 +377,7 @@ export const antigravityAcpPlugin = Plugin.define({
                   sessionID: sessionID as never,
                   agent: (cached.agent ?? "default") as never,
                   messageID: "acp-mcp-call" as never,
-                  callID: `mcp-${Date.now()}` as never,
+                  callID: `mcp-${Date.now()}-${++mcpCallSeq}` as never,
                   signal,
                   progress: async () => {},
                 } as never);
@@ -350,33 +402,18 @@ export const antigravityAcpPlugin = Plugin.define({
               return config.systemPromptAppend;
             }
             const cached = turnContextRegistry.getBySessionId(sessionID);
-            if (config.tools && cached && Object.keys(cached.tools).length > 0) {
-              const bridged = filterBridgedTools(
-                cached.tools,
-                config.excludeTools,
-                config.delegateTools,
-              );
-              if (bridged.length === 0) return undefined;
-              const delegatedShell = bridged.find(
-                (t) =>
-                  delegatedToolNamesLower.has(t.name.toLowerCase()) &&
-                  (t.name.toLowerCase() === "shell" || t.name.toLowerCase() === "bash"),
-              )?.name;
+            const bridged = cached?.bridgedTools ?? [];
+            if (config.tools && bridged.length > 0) {
+              const delegatedShell = bridged.find((t) => {
+                const lower = t.name.toLowerCase();
+                return delegatedToolNamesLower.has(lower) && (lower === "shell" || lower === "bash");
+              })?.name;
               return buildDefaultToolsPrompt(delegatedShell);
             }
             return undefined;
           },
           steerCoordinator: config.steer ? steerCoordinator : undefined,
           delegatedCoordinator,
-          onTurnStart: (meta, agySessionId) => {
-            permissionCtxByAgySession.set(agySessionId, {
-              sessionID: meta.sessionID as never,
-              agent: meta.agent,
-            });
-          },
-          onTurnEnd: (_meta, agySessionId) => {
-            permissionCtxByAgySession.delete(agySessionId);
-          },
         });
       },
       { providerID: PROVIDER_ID },
@@ -384,8 +421,8 @@ export const antigravityAcpPlugin = Plugin.define({
 
     // Cleanup on OpenCode shutdown
     return async () => {
-      await steerCoordinator?.dispose();
-      await delegatedCoordinator?.dispose();
+      await steerCoordinator.dispose();
+      await delegatedCoordinator.dispose();
       await acpClient.dispose();
       await mcpBridge.dispose();
       tempStore.cleanup();

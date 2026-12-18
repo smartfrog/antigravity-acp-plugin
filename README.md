@@ -53,7 +53,7 @@ npm run build
 | `handoffMaxTokens` | `400000` | Estimated token budget for context handoff (capped at 60% of the target model's context window) |
 | `handoffMaxChars` | `handoffMaxTokens * 4` | Explicit character limit |
 | `tools` | `true` | Expose non-native OpenCode tools to `agy` via HTTP MCP |
-| `delegateTools` | `["shell", "bash", "subagent"]` | OpenCode tools delegated back to OpenCode's native `SessionRunner` (`providerExecuted: false`) for live output streaming and native `Ctrl+B` backgrounding (`[]` to disable) |
+| `delegateTools` | `["shell", "bash", "subagent", "question"]` | OpenCode tools delegated back to OpenCode's native `SessionRunner` (`providerExecuted: false`) for live output streaming, interactive `question` forms, and native `Ctrl+B` backgrounding (`[]` to disable) |
 | `excludeTools` | `[]` | Glob patterns of tools to exclude from the MCP bridge |
 | `systemPromptAppend` | `true` | Note appended to the `agy` system prompt (`string` or `false`) |
 | `disableTelemetry` | `true` | Pass `--disable-telemetry` to `agy acp` |

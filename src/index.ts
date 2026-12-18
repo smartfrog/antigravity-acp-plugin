@@ -28,12 +28,16 @@ import { handleAcpPermissionRequest } from "./provider/permissions.js";
 const MODELS_CACHE_KEY = "antigravity-acp:models:v1";
 const SESSION_KEY_PREFIX = "antigravity-acp:session:";
 
-function buildDefaultToolsPrompt(delegated: { shell?: string; subagent?: string }): string {
+function buildDefaultToolsPrompt(delegated: {
+  shell?: string;
+  subagent?: string;
+  question?: string;
+}): string {
   const lines = [
     "You are running inside OpenCode via ACP.",
     "Additional tools from OpenCode are attached under the `opencode` MCP server.",
   ];
-  if (delegated.shell || delegated.subagent) {
+  if (delegated.shell || delegated.subagent || delegated.question) {
     lines.push("Prefer your own built-in tools for reading, editing, searching files, and web lookups.");
     if (delegated.shell) {
       lines.push(
@@ -47,6 +51,11 @@ function buildDefaultToolsPrompt(delegated: { shell?: string; subagent?: string 
       lines.push(
         `For spawning subagents or parallel reviews/research, ALWAYS use the \`${delegated.subagent}\` tool on the \`opencode\` MCP server (read its schema once and invoke it via \`call_mcp_tool\`) instead of your built-in \`invoke_subagent\`, \`define_subagent\`, or \`swarm\`.`,
         "OpenCode subagents run as independent background child sessions so your turn ends cleanly right after launching them, follow-up user messages never cancel running subagents, and their reports are delivered automatically when they finish.",
+      );
+    }
+    if (delegated.question) {
+      lines.push(
+        `For asking the user structured multiple-choice questions, ALWAYS use the \`${delegated.question}\` tool on the \`opencode\` MCP server instead of your built-in \`ask_question\` so OpenCode renders its native interactive question UI.`,
       );
     }
     lines.push("Use the other `opencode` MCP tools for OpenCode-specific capabilities you do not natively have.");
@@ -389,7 +398,7 @@ export const antigravityAcpPlugin = Plugin.define({
                   sessionID: sessionID as never,
                   agent: (cached.agent ?? "default") as never,
                   messageID: "acp-mcp-call" as never,
-                  callID: `mcp-${Date.now()}-${++mcpCallSeq}` as never,
+                  id: `mcp-${Date.now()}-${++mcpCallSeq}` as never,
                   signal,
                   progress: async () => {},
                 } as never);
@@ -424,7 +433,15 @@ export const antigravityAcpPlugin = Plugin.define({
                 const lower = t.name.toLowerCase();
                 return delegatedToolNamesLower.has(lower) && lower === "subagent";
               })?.name;
-              return buildDefaultToolsPrompt({ shell: delegatedShell, subagent: delegatedSubagent });
+              const delegatedQuestion = bridged.find((t) => {
+                const lower = t.name.toLowerCase();
+                return delegatedToolNamesLower.has(lower) && lower === "question";
+              })?.name;
+              return buildDefaultToolsPrompt({
+                shell: delegatedShell,
+                subagent: delegatedSubagent,
+                question: delegatedQuestion,
+              });
             }
             return undefined;
           },

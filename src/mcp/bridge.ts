@@ -62,11 +62,14 @@ export function filterBridgedTools(
     const isDelegatedShell =
       delegatedLower.has(lower) && (lower === "shell" || lower === "bash");
     const isDelegatedSubagent = delegatedLower.has(lower) && lower === "subagent";
+    const isDelegatedQuestion = delegatedLower.has(lower) && lower === "question";
     const description = isDelegatedShell
       ? `[PREFERRED FOR SHELL COMMANDS IN OPENCODE] Use this OpenCode \`${name}\` tool instead of your built-in \`run_command\` so OpenCode streams live terminal output and lets the user move long commands to the background with Ctrl+B (keep blocking timeout <= 120000 ms).\n\n${baseDescription}`
       : isDelegatedSubagent
         ? `[PREFERRED FOR SUBAGENTS IN OPENCODE] Use this OpenCode \`${name}\` tool instead of your built-in \`invoke_subagent\`, \`define_subagent\`, or \`swarm\` so subagents run as independent OpenCode child sessions that are never cancelled by follow-up user messages and let your turn end cleanly.\n\n${baseDescription}`
-        : baseDescription;
+        : isDelegatedQuestion
+          ? `[PREFERRED FOR ASKING THE USER IN OPENCODE] Use this OpenCode \`${name}\` tool instead of your built-in \`ask_question\` so OpenCode renders its native interactive question prompt in the UI.\n\n${baseDescription}`
+          : baseDescription;
     result.push({
       name,
       description,

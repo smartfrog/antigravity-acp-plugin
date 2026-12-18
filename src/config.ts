@@ -65,9 +65,10 @@ export const PluginConfigSchema = z.object({
   steerToolGraceMs: z.union([z.string(), z.number()]).default(0),
   /**
    * OpenCode tools delegated back to OpenCode's native SessionRunner (`providerExecuted: false`)
-   * for live TUI streaming and native `Ctrl+B` backgrounding. Set to `[]` to disable delegation.
+   * for live TUI streaming, interactive forms (`question`), and native `Ctrl+B` backgrounding.
+   * Set to `[]` to disable delegation.
    */
-  delegateTools: z.array(z.string()).default(["shell", "bash", "subagent"]),
+  delegateTools: z.array(z.string()).default(["shell", "bash", "subagent", "question"]),
 });
 
 export interface PluginConfig {

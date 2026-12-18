@@ -50,21 +50,24 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
       edit: { description: "edit", input: {} },
       shell: { description: "OpenCode shell", input: { type: "object" } },
       subagent: { description: "OpenCode subagent", input: { type: "object" } },
+      question: { description: "OpenCode question", input: { type: "object" } },
       custom_tool: { description: "Custom", input: {} },
     };
 
     const withDefaults = filterBridgedTools(tools, [], resolveConfig({}).delegateTools);
-    expect(withDefaults.map((t) => t.name)).toEqual(["shell", "subagent", "custom_tool"]);
+    expect(withDefaults.map((t) => t.name)).toEqual(["shell", "subagent", "question", "custom_tool"]);
     expect(withDefaults[0]!.description).toContain("PREFERRED FOR SHELL COMMANDS IN OPENCODE");
     expect(withDefaults[0]!.description).toContain("Ctrl+B");
     expect(withDefaults[1]!.description).toContain("PREFERRED FOR SUBAGENTS IN OPENCODE");
     expect(withDefaults[1]!.description).toContain("invoke_subagent");
+    expect(withDefaults[2]!.description).toContain("PREFERRED FOR ASKING THE USER IN OPENCODE");
+    expect(withDefaults[2]!.description).toContain("ask_question");
 
     const disabled = filterBridgedTools(tools, [], []);
-    expect(disabled.map((t) => t.name)).toEqual(["subagent", "custom_tool"]);
+    expect(disabled.map((t) => t.name)).toEqual(["subagent", "question", "custom_tool"]);
 
-    const excluded = filterBridgedTools(tools, ["shell"], ["shell", "subagent"]);
-    expect(excluded.map((t) => t.name)).toEqual(["subagent", "custom_tool"]);
+    const excluded = filterBridgedTools(tools, ["shell"], ["shell", "subagent", "question"]);
+    expect(excluded.map((t) => t.name)).toEqual(["subagent", "question", "custom_tool"]);
   });
 
   it("isolates per-session tool lists and executors on HttpMcpBridge via /mcp/:sessionID", async () => {

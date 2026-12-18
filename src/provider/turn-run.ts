@@ -22,6 +22,14 @@ import {
 const DEFAULT_CANCEL_YIELD_TIMEOUT_MS = 10_000;
 const DEFAULT_DELEGATED_BATCH_MS = 20;
 
+/**
+ * Built-in `agy` tools that spawn internal background tasks/subagents surviving after their own
+ * ACP `tool_call` reports `status: "completed"`. Because `agy acp` treats `session/cancel` with
+ * `kill_background_tasks=true`, Soft-Yield must NEVER cancel a turn after one of these ran.
+ */
+const NATIVE_AGY_ASYNC_TOOL_RE =
+  /^(?:run\s+)?(?:invoke_subagent|send_message|run_workflow|schedule|swarm)\b/i;
+
 type PromptRunOutcome =
   | { readonly ok: true; readonly stopReason?: string; readonly usage?: RawAcpUsage }
   | { readonly ok: false; readonly error: unknown };
@@ -103,6 +111,7 @@ export class ActiveTurnRun {
   private lastContextUsed?: number;
   private lastContextSize?: number;
   private sawAnyUpdate = false;
+  private hasNativeAsyncWork = false;
   private softYieldTriggered = false;
   private forceAborted = false;
 
@@ -450,6 +459,12 @@ export class ActiveTurnRun {
       this.clearHopTimer(hop, "graceTimer");
       return;
     }
+    // Never auto-cancel a turn that launched native `agy` background subagents/workflows:
+    // `agy acp` handles `session/cancel` with `kill_background_tasks=true`. Only explicit `Esc` cancels it.
+    if (this.hasNativeAsyncWork) {
+      this.clearHopTimer(hop, "graceTimer");
+      return;
+    }
     if (!this.hasInFlightAcpTools()) {
       this.triggerSoftYield(hop);
     } else if (!hasUserSteer) {
@@ -457,7 +472,13 @@ export class ActiveTurnRun {
     } else if (this.config.steerToolGraceMs > 0 && !hop.graceTimer) {
       hop.graceTimer = setTimeout(() => {
         hop.graceTimer = null;
-        if (hop.steerPending && !this.softYieldTriggered && this.hop === hop && !this.finalized) {
+        if (
+          hop.steerPending &&
+          !this.hasNativeAsyncWork &&
+          !this.softYieldTriggered &&
+          this.hop === hop &&
+          !this.finalized
+        ) {
           this.triggerSoftYield(hop);
         }
       }, this.config.steerToolGraceMs);
@@ -478,6 +499,7 @@ export class ActiveTurnRun {
   private maybeYieldAtBoundary(hop: StreamHop): void {
     if (
       hop.steerPending &&
+      !this.hasNativeAsyncWork &&
       !this.softYieldTriggered &&
       this.hop === hop &&
       !this.finalized &&
@@ -669,6 +691,10 @@ export class ActiveTurnRun {
 
         this.closeOpenBlocks(hop);
         const toolName = update.title || update.kind || "antigravity_tool";
+        if (NATIVE_AGY_ASYNC_TOOL_RE.test(toolName.trim())) {
+          this.hasNativeAsyncWork = true;
+          this.clearHopTimer(hop, "graceTimer");
+        }
         const inputJson = safeJsonInput(update.rawInput);
         if (!this.emittedAcpTools.has(callId)) {
           this.emittedAcpTools.set(callId, { name: toolName, inputJson, emittedResult: false });

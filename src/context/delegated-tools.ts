@@ -85,14 +85,17 @@ export function isDelegatedAcpToolNotification(
   delegatedToolNamesLower: ReadonlySet<string>,
 ): boolean {
   if (delegatedToolNamesLower.size === 0) return false;
-  if (typeof update.kind === "string" && NATIVE_ACP_TOOL_KINDS.has(update.kind.toLowerCase())) {
-    return false;
-  }
 
+  // Check explicit MCP `ServerName` + `ToolName` pairing FIRST: `agy acp` may emit `kind: "execute"`
+  // on `MCP Tool shell`, so checking `rawInput` before `NATIVE_ACP_TOOL_KINDS` prevents duplicate widgets.
   const { serverName, toolName } = readMcpRawInput(update.rawInput);
   if (serverName) {
     if (!isOpenCodeMcpServerName(serverName)) return false;
     return Boolean(toolName && delegatedToolNamesLower.has(toolName.toLowerCase()));
+  }
+
+  if (typeof update.kind === "string" && NATIVE_ACP_TOOL_KINDS.has(update.kind.toLowerCase())) {
+    return false;
   }
 
   const title = typeof update.title === "string" ? update.title.trim().toLowerCase() : "";

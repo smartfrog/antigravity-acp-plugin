@@ -626,6 +626,57 @@ rl.on("line", (line) => {
           }
 
           // Emit thinking chunk
+          if (joinedText.includes("NATIVE_SUBAGENT_WAIT")) {
+            // Reproduces agy launching its built-in `invoke_subagent` (which immediately reports
+            // `status: "completed"`) and then waiting inside `session/prompt` for subagent reports.
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "tool_call",
+                  toolCallId: "tc-native-sub-1",
+                  title: "Run invoke_subagent",
+                  kind: "other",
+                  status: "completed",
+                  rawInput: { Role: "Correctness Reviewer", TypeName: "research" },
+                  content: [{ type: "content", content: { type: "text", text: "Created subagent sub-1" } }],
+                },
+              },
+            });
+            send({
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "Subagent launched; waiting for report..." },
+                },
+              },
+            });
+            const wasCancelled = await waitAbortable(200);
+            if (!wasCancelled) {
+              send({
+                method: "session/update",
+                params: {
+                  sessionId,
+                  update: {
+                    sessionUpdate: "agent_message_chunk",
+                    content: { type: "text", text: "\nSubagent report received!" },
+                  },
+                },
+              });
+            }
+            send({
+              id: msg.id,
+              result: {
+                stopReason: wasCancelled ? "cancelled" : "end_turn",
+                usage: { inputTokens: 120, outputTokens: 40 },
+              },
+            });
+            return;
+          }
+
           if (joinedText.includes("MULTI_BLOCK_TEXT")) {
             send({
               method: "session/update",

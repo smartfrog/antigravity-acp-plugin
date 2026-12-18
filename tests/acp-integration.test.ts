@@ -1859,4 +1859,76 @@ describe("ACP Integration (fake-agy stdio)", () => {
     expect(smallCacheInclusive.inputTokens.noCache).toBe(97);
     expect(smallCacheInclusive.inputTokens.cacheRead).toBe(3);
   });
+
+  it("does NOT cancel a turn on steer after agy launched native invoke_subagent (anti-kill shield)", async () => {
+    const fakeBin = resolve(process.cwd(), "tests/fixtures/fake-agy-bin.mjs");
+    const config = resolveConfig({
+      command: fakeBin,
+      args: [],
+      models: "all",
+      idleTimeout: 0,
+      disableTelemetry: false,
+      steer: true,
+      // Even with a short steerToolGraceMs, native async subagents must NEVER be killed by steer!
+      steerToolGraceMs: 25,
+    });
+    const client = new AcpClientManager(config);
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const steerCoordinator = new SteerCoordinator({ debounceMs: 0 });
+    disposables.push(() => client.dispose());
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => steerCoordinator.dispose());
+
+    const sessionID = "oc-sess-native-subagent-shield";
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      steerCoordinator,
+      getTurnMetadata: () => ({ sessionID, variant: "xhigh", cwd: process.cwd() }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const res = await model.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "NATIVE_SUBAGENT_WAIT" }] }],
+    });
+
+    const parts: LanguageModelV3StreamPart[] = [];
+    const reader = res.stream.getReader();
+    let steered = false;
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      parts.push(value);
+      // User sends a follow-up steer message AFTER invoke_subagent completed and while agy waits for report
+      if (!steered && value.type === "text-delta") {
+        steered = true;
+        steerCoordinator.handleEvent({
+          type: "session.inbox.enqueued",
+          data: {
+            sessionID,
+            inboxID: "msg-user-followup-while-subagent-runs",
+            item: { type: "user", delivery: "steer" },
+          },
+        });
+      }
+    }
+
+    expect(steered).toBe(true);
+    const text = parts
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    const finish = parts.find((p) => p.type === "finish");
+    // Turn MUST finish naturally with the subagent report (NOT steer_yield / cancelled)!
+    expect(text).toContain("Subagent report received!");
+    expect(finish?.type === "finish" && finish.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    });
+  });
 });

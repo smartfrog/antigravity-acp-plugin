@@ -28,22 +28,34 @@ import { handleAcpPermissionRequest } from "./provider/permissions.js";
 const MODELS_CACHE_KEY = "antigravity-acp:models:v1";
 const SESSION_KEY_PREFIX = "antigravity-acp:session:";
 
-function buildDefaultToolsPrompt(delegatedShellTool?: string): string {
-  if (delegatedShellTool) {
-    return [
-      "You are running inside OpenCode via ACP.",
-      "Additional tools from OpenCode are attached under the `opencode` MCP server.",
-      "Prefer your own built-in tools for reading, editing, searching files, and web lookups.",
-      `For running shell commands, ALWAYS use the \`${delegatedShellTool}\` tool on the \`opencode\` MCP server (read its schema once and invoke it via \`call_mcp_tool\`) instead of your built-in \`run_command\`.`,
-      "This lets OpenCode stream live terminal output, enforce native shell permissions, let the user move long commands to the background with Ctrl+B, and lets you pass `background: true` for long downloads/builds/benchmarks so your turn ends cleanly without blocking the user (keep blocking `timeout` <= 120000 ms).",
-      "Use the other `opencode` MCP tools for OpenCode-specific capabilities you do not natively have.",
-    ].join(" ");
-  }
-  return [
+function buildDefaultToolsPrompt(delegated: { shell?: string; subagent?: string }): string {
+  const lines = [
     "You are running inside OpenCode via ACP.",
     "Additional tools from OpenCode are attached under the `opencode` MCP server.",
-    "Prefer your own built-in tools for reading, editing, searching files, running shell commands, and web lookups; use the `opencode` MCP tools only for capabilities you do not natively have.",
-  ].join(" ");
+  ];
+  if (delegated.shell || delegated.subagent) {
+    lines.push("Prefer your own built-in tools for reading, editing, searching files, and web lookups.");
+    if (delegated.shell) {
+      lines.push(
+        `For running shell commands, ALWAYS use the \`${delegated.shell}\` tool on the \`opencode\` MCP server (read its schema once and invoke it via \`call_mcp_tool\`) instead of your built-in \`run_command\`.`,
+        "This lets OpenCode stream live terminal output, enforce native shell permissions, let the user move long commands to the background with Ctrl+B, and lets you pass `background: true` for long downloads/builds/benchmarks so your turn ends cleanly without blocking the user (keep blocking `timeout` <= 120000 ms).",
+      );
+    } else {
+      lines.push("Use your own built-in `run_command` for shell commands.");
+    }
+    if (delegated.subagent) {
+      lines.push(
+        `For spawning subagents or parallel reviews/research, ALWAYS use the \`${delegated.subagent}\` tool on the \`opencode\` MCP server (read its schema once and invoke it via \`call_mcp_tool\`) instead of your built-in \`invoke_subagent\`, \`define_subagent\`, or \`swarm\`.`,
+        "OpenCode subagents run as independent background child sessions so your turn ends cleanly right after launching them, follow-up user messages never cancel running subagents, and their reports are delivered automatically when they finish.",
+      );
+    }
+    lines.push("Use the other `opencode` MCP tools for OpenCode-specific capabilities you do not natively have.");
+  } else {
+    lines.push(
+      "Prefer your own built-in tools for reading, editing, searching files, running shell commands, and web lookups; use the `opencode` MCP tools only for capabilities you do not natively have.",
+    );
+  }
+  return lines.join(" ");
 }
 
 function createStorageBackedSessionStore(context: Plugin.Context): SessionStateStore {
@@ -408,7 +420,11 @@ export const antigravityAcpPlugin = Plugin.define({
                 const lower = t.name.toLowerCase();
                 return delegatedToolNamesLower.has(lower) && (lower === "shell" || lower === "bash");
               })?.name;
-              return buildDefaultToolsPrompt(delegatedShell);
+              const delegatedSubagent = bridged.find((t) => {
+                const lower = t.name.toLowerCase();
+                return delegatedToolNamesLower.has(lower) && lower === "subagent";
+              })?.name;
+              return buildDefaultToolsPrompt({ shell: delegatedShell, subagent: delegatedSubagent });
             }
             return undefined;
           },

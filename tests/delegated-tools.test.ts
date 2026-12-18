@@ -57,6 +57,8 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
     expect(withDefaults.map((t) => t.name)).toEqual(["shell", "subagent", "custom_tool"]);
     expect(withDefaults[0]!.description).toContain("PREFERRED FOR SHELL COMMANDS IN OPENCODE");
     expect(withDefaults[0]!.description).toContain("Ctrl+B");
+    expect(withDefaults[1]!.description).toContain("PREFERRED FOR SUBAGENTS IN OPENCODE");
+    expect(withDefaults[1]!.description).toContain("invoke_subagent");
 
     const disabled = filterBridgedTools(tools, [], []);
     expect(disabled.map((t) => t.name)).toEqual(["subagent", "custom_tool"]);
@@ -156,13 +158,24 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
         delegated,
       ),
     ).toBe(false);
-    // Native ACP tool kinds must never be suppressed as delegated MCP notifications even if title matches
+    // Native ACP tool kinds must never be suppressed as delegated MCP notifications when rawInput has no MCP pairing
     expect(
       isDelegatedAcpToolNotification(
         { kind: "execute", title: "shell" },
         delegated,
       ),
     ).toBe(false);
+    // Explicit MCP ServerName/ToolName MUST still be suppressed even if agy tags MCP Tool shell with kind: "execute"
+    expect(
+      isDelegatedAcpToolNotification(
+        {
+          kind: "execute",
+          title: "MCP Tool shell",
+          rawInput: { ServerName: "opencode", ToolName: "shell", Arguments: { command: "git status" } },
+        },
+        delegated,
+      ),
+    ).toBe(true);
 
     // Must NOT match native agy run_command titles or non-delegated MCP tools
     expect(

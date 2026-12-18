@@ -8,7 +8,7 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider";
 import type { McpServer } from "@agentclientprotocol/sdk";
-import type { AcpClientManager } from "../acp/client.js";
+import type { AcpClientManager, RawSessionResponse } from "../acp/client.js";
 import { PROVIDER_ID, type PluginConfig } from "../config.js";
 import {
   extractDelegatedToolResults,
@@ -139,16 +139,14 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
     };
     const syncPlan = planContextSync(options.prompt, existingState, syncBudget);
 
-    const openFreshSession = async (handoffContext?: string): Promise<string> => {
-      const created = await acpClient.newSession({
+    const openFreshSession = async (handoffContext?: string): Promise<RawSessionResponse> =>
+      acpClient.newSession({
         cwd: meta.cwd,
         mcpServers,
         systemPromptAppend: joinSystemPromptParts(baseSystemPromptAppend, handoffContext),
       });
-      return created.sessionId;
-    };
 
-    const openFullHandoffSession = (): Promise<string> => {
+    const openFullHandoffSession = (): Promise<RawSessionResponse> => {
       const full = planContextSync(options.prompt, undefined, syncBudget);
       return openFreshSession(full.kind === "handoff-new" ? full.contextPrefix : undefined);
     };
@@ -156,6 +154,7 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
     // Resolve or open the ACP session.
     // `handoff-new` passes prior history via `systemPrompt.append` on `session/new` to bypass
     // `agy`'s ~191KB user-turn truncation limit and keep the handoff prompt-cached.
+    let sessionResponse: RawSessionResponse;
     let agySessionId: string;
     let isFreshSession = false;
     let promptContextBlock = "";
@@ -174,41 +173,82 @@ export class AntigravityLanguageModel implements LanguageModelV3 {
       if (prevId) {
         await acpClient.closeSession(prevId);
       }
-      agySessionId = forceHandoffForOversizedNotice
+      sessionResponse = forceHandoffForOversizedNotice
         ? await openFullHandoffSession()
         : await openFreshSession(syncPlan.kind === "handoff-new" ? syncPlan.contextPrefix : undefined);
+      agySessionId = sessionResponse.sessionId;
       isFreshSession = true;
     } else {
       agySessionId = syncPlan.agySessionId;
       try {
-        await acpClient.resumeSession({ sessionId: agySessionId, cwd: meta.cwd, mcpServers });
+        sessionResponse = await acpClient.resumeSession({
+          sessionId: agySessionId,
+          cwd: meta.cwd,
+          mcpServers,
+        });
         if (syncPlan.kind === "resume-delta") {
           promptContextBlock = syncPlan.contextPrefix;
         }
       } catch {
-        agySessionId = await openFullHandoffSession();
+        sessionResponse = await openFullHandoffSession();
+        agySessionId = sessionResponse.sessionId;
         isFreshSession = true;
       }
     }
 
     assertNotAborted("Aborted before Antigravity prompt dispatched.");
 
-    // Apply model, thinking level, and mode (`plan` <-> `default`) on the ACP session.
+    // Reconcile model, thinking level, and mode (`plan` <-> `default`) against the LIVE
+    // `configOptions` returned by `session/new` or `session/resume`. `agy acp` resets all three
+    // to server defaults when a session is resumed in a freshly restarted `agy` process (e.g.
+    // after `idleTimeout` or `opencode service restart`), and switching `model` also resets
+    // `thought_level` to the new model's default.
     const thoughtLevel = meta.variant;
     const desiredMode: "plan" | "default" = meta.agent === "plan" ? "plan" : "default";
 
-    if (isFreshSession || existingState?.lastModelId !== this.modelId) {
-      await acpClient.setConfigOption(agySessionId, "model", this.modelId);
+    let liveOptions = sessionResponse.configOptions ?? undefined;
+    let modelChangedWithoutLiveOptions = false;
+
+    const liveModel = readConfigOptionValue(liveOptions, "model");
+    const shouldSetModel =
+      liveModel !== undefined
+        ? liveModel !== this.modelId
+        : isFreshSession || existingState?.lastModelId !== this.modelId;
+    if (shouldSetModel) {
+      const updated = await acpClient.setConfigOption(agySessionId, "model", this.modelId);
+      if (updated?.configOptions && updated.configOptions.length > 0) {
+        liveOptions = updated.configOptions;
+      } else {
+        modelChangedWithoutLiveOptions = true;
+      }
     }
-    if (thoughtLevel && (isFreshSession || existingState?.lastThoughtLevel !== thoughtLevel)) {
-      await acpClient.setConfigOption(agySessionId, "thought_level", thoughtLevel);
+
+    if (thoughtLevel) {
+      const liveThoughtLevel = readConfigOptionValue(liveOptions, "thought_level");
+      const shouldSetThought =
+        modelChangedWithoutLiveOptions ||
+        (liveThoughtLevel !== undefined
+          ? liveThoughtLevel !== thoughtLevel
+          : isFreshSession || existingState?.lastThoughtLevel !== thoughtLevel);
+      if (shouldSetThought) {
+        const updated = await acpClient.setConfigOption(agySessionId, "thought_level", thoughtLevel);
+        if (updated?.configOptions && updated.configOptions.length > 0) {
+          liveOptions = updated.configOptions;
+        }
+      }
     }
-    if (
-      !isAuxiliary &&
-      ((isFreshSession && desiredMode === "plan") ||
-        (!isFreshSession && (existingState?.lastMode ?? "default") !== desiredMode))
-    ) {
-      await acpClient.setConfigOption(agySessionId, "mode", desiredMode);
+
+    if (!isAuxiliary) {
+      const liveMode =
+        readConfigOptionValue(liveOptions, "mode") ?? sessionResponse.modes?.currentModeId;
+      const shouldSetMode =
+        liveMode !== undefined
+          ? liveMode !== desiredMode
+          : (isFreshSession && desiredMode === "plan") ||
+            (!isFreshSession && (existingState?.lastMode ?? "default") !== desiredMode);
+      if (shouldSetMode) {
+        await acpClient.setConfigOption(agySessionId, "mode", desiredMode);
+      }
     }
 
     if (!isFreshSession && runtimeNotice) {
@@ -341,4 +381,12 @@ export function extractOpenCodeSystemPrompt(
 function joinSystemPromptParts(...parts: (string | undefined)[]): string | undefined {
   const kept = parts.filter((p): p is string => Boolean(p && p.trim()));
   return kept.length > 0 ? kept.join("\n\n") : undefined;
+}
+
+function readConfigOptionValue(
+  configOptions: ReadonlyArray<{ id: string; currentValue?: unknown }> | undefined,
+  id: string,
+): string | undefined {
+  const opt = configOptions?.find((c) => c.id === id);
+  return typeof opt?.currentValue === "string" ? opt.currentValue : undefined;
 }

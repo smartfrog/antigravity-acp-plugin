@@ -1931,4 +1931,116 @@ describe("ACP Integration (fake-agy stdio)", () => {
       raw: "end_turn",
     });
   });
+
+  it("restores mode=plan, thought_level, and model on session/resume after agy restarts and resets live configOptions", async () => {
+    const fakeBin = resolve(process.cwd(), "tests/fixtures/fake-agy-bin.mjs");
+    const config = resolveConfig({
+      command: fakeBin,
+      args: ["--reset-on-resume"],
+      disableTelemetry: false,
+      idleTimeout: 0,
+    });
+    const client = new AcpClientManager(config);
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    disposables.push(() => client.dispose());
+    disposables.push(() => tempStore.cleanup());
+
+    const sessionID = "oc-sess-plan-restart";
+    const model = new AntigravityLanguageModel({
+      modelId: "claude-opus-5-5",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      getTurnMetadata: () => ({
+        sessionID,
+        agent: "plan",
+        variant: "medium",
+        cwd: process.cwd(),
+      }),
+      getMcpServers: async () => [],
+      getSystemPromptAppend: () => undefined,
+    });
+
+    // Turn 1: fresh session sets model=claude-opus-5-5, thought_level=medium, mode=plan
+    const p1: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Plan step 1" }] },
+    ];
+    const parts1 = await collectStream((await model.doStream({ prompt: p1 })).stream);
+    const t1 = parts1
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t1).toContain("model=claude-opus-5-5/medium");
+    expect(t1).toContain("mode=plan");
+
+    // Turn 2: session/resume resets server configOptions to defaults (gemini-4-neon/high, mode=default),
+    // while stateStore STILL has lastModelId/lastThoughtLevel/lastMode from Turn 1.
+    // Plugin must reconcile against LIVE configOptions and restore all three!
+    const p2: LanguageModelV3Prompt = [
+      ...p1,
+      { role: "assistant", content: [{ type: "text", text: t1 }] },
+      { role: "user", content: [{ type: "text", text: "Plan step 2 after idle restart" }] },
+    ];
+    const parts2 = await collectStream((await model.doStream({ prompt: p2 })).stream);
+    const t2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t2).toContain("turns=2");
+    expect(t2).toContain("model=claude-opus-5-5/medium");
+    expect(t2).toContain("mode=plan");
+  });
+
+  it("re-applies thought_level after switching model mid-session when agy resets thought_level", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    disposables.push(() => tempStore.cleanup());
+
+    const sessionID = "oc-sess-model-switch-thought";
+    const mkModel = (modelId: string) =>
+      new AntigravityLanguageModel({
+        modelId,
+        config,
+        acpClient: client,
+        stateStore,
+        tempStore,
+        getTurnMetadata: () => ({
+          sessionID,
+          agent: "build",
+          variant: "medium",
+          cwd: process.cwd(),
+        }),
+        getMcpServers: async () => [],
+        getSystemPromptAppend: () => undefined,
+      });
+
+    // Turn 1: gemini-4-neon with variant=medium
+    const p1: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "Turn 1 neon medium" }] },
+    ];
+    const parts1 = await collectStream((await mkModel("gemini-4-neon").doStream({ prompt: p1 })).stream);
+    const t1 = parts1
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t1).toContain("model=gemini-4-neon/medium");
+
+    // Turn 2: switch to claude-opus-5-5 with SAME variant=medium.
+    // Switching model resets thought_level to "high" in agy; plugin must re-apply "medium"!
+    const p2: LanguageModelV3Prompt = [
+      ...p1,
+      { role: "assistant", content: [{ type: "text", text: t1 }] },
+      { role: "user", content: [{ type: "text", text: "Turn 2 opus medium" }] },
+    ];
+    const parts2 = await collectStream((await mkModel("claude-opus-5-5").doStream({ prompt: p2 })).stream);
+    const t2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    expect(t2).toContain("turns=2");
+    expect(t2).toContain("model=claude-opus-5-5/medium");
+  });
 });

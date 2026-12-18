@@ -40,6 +40,48 @@ const sessions = new Map<
 const pendingPermissions = new Map<number, (result: unknown) => void>();
 const activePrompts = new Map<string, { cancel: () => void }>();
 
+const resetConfigOnResume = process.argv.includes("--reset-on-resume");
+
+function buildConfigOptions(sess: { model: string; thoughtLevel: string; mode: string }) {
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: sess.model,
+      options: [
+        { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+        { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
+      ],
+    },
+    {
+      id: "thought_level",
+      name: "Thinking Level",
+      category: "thought_level",
+      type: "select",
+      currentValue: sess.thoughtLevel,
+      options: [
+        { value: "low", name: "Low" },
+        { value: "medium", name: "Medium" },
+        { value: "high", name: "High" },
+        { value: "xhigh", name: "Extra" },
+      ],
+    },
+    {
+      id: "mode",
+      name: "Mode",
+      category: "mode",
+      type: "select",
+      currentValue: sess.mode,
+      options: [
+        { value: "default", name: "Default" },
+        { value: "plan", name: "Plan" },
+      ],
+    },
+  ];
+}
+
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 }
@@ -88,17 +130,18 @@ rl.on("line", (line) => {
       const meta = msg.params?._meta as
         | { antigravity?: { systemPrompt?: { append?: string } } }
         | undefined;
-      sessions.set(sessionId, {
+      const createdSess = {
         cwd: String(msg.params?.cwd ?? process.cwd()),
         model: "gemini-4-neon",
         thoughtLevel: "high",
         mode: "default",
-        history: [],
+        history: [] as string[],
         systemPromptAppend: meta?.antigravity?.systemPrompt?.append ?? "",
         mcpServers: Array.isArray(msg.params?.mcpServers)
           ? (msg.params.mcpServers as StoredMcpServer[])
           : [],
-      });
+      };
+      sessions.set(sessionId, createdSess);
       send({
         id: msg.id,
         result: {
@@ -114,32 +157,8 @@ rl.on("line", (line) => {
             ],
             currentModelId: "gemini-4-neon-high",
           },
-          configOptions: [
-            {
-              id: "model",
-              name: "Model",
-              category: "model",
-              type: "select",
-              currentValue: "gemini-4-neon",
-              options: [
-                { value: "gemini-4-neon", name: "Gemini 4 Neon" },
-                { value: "claude-opus-5-5", name: "Claude Opus 5.5" },
-              ],
-            },
-            {
-              id: "thought_level",
-              name: "Thinking Level",
-              category: "thought_level",
-              type: "select",
-              currentValue: "high",
-              options: [
-                { value: "low", name: "Low" },
-                { value: "medium", name: "Medium" },
-                { value: "high", name: "High" },
-                { value: "xhigh", name: "Extra" },
-              ],
-            },
-          ],
+          configOptions: buildConfigOptions(createdSess),
+          modes: { currentModeId: createdSess.mode },
         },
       });
       break;
@@ -157,7 +176,21 @@ rl.on("line", (line) => {
         if (Array.isArray(msg.params?.mcpServers)) {
           existing.mcpServers = msg.params.mcpServers as StoredMcpServer[];
         }
-        send({ id: msg.id, result: { sessionId } });
+        if (resetConfigOnResume) {
+          // Simulate `agy acp` process restart: trajectory loads from disk, but
+          // in-memory session configOptions reset to server defaults.
+          existing.model = "gemini-4-neon";
+          existing.thoughtLevel = "high";
+          existing.mode = "default";
+        }
+        send({
+          id: msg.id,
+          result: {
+            sessionId,
+            configOptions: buildConfigOptions(existing),
+            modes: { currentModeId: existing.mode },
+          },
+        });
       }
       break;
     }
@@ -173,11 +206,18 @@ rl.on("line", (line) => {
       const sessionId = String(msg.params?.sessionId ?? "");
       const sess = sessions.get(sessionId);
       if (sess) {
-        if (msg.params?.configId === "model") sess.model = String(msg.params.value);
+        if (msg.params?.configId === "model") {
+          sess.model = String(msg.params.value);
+          // Match real `agy acp`: switching model resets thought_level to the new model's default.
+          sess.thoughtLevel = "high";
+        }
         if (msg.params?.configId === "thought_level") sess.thoughtLevel = String(msg.params.value);
         if (msg.params?.configId === "mode") sess.mode = String(msg.params.value);
       }
-      send({ id: msg.id, result: { configOptions: [] } });
+      send({
+        id: msg.id,
+        result: { configOptions: sess ? buildConfigOptions(sess) : [] },
+      });
       break;
     }
 

@@ -277,7 +277,7 @@ rl.on("line", (line) => {
 
       void (async () => {
         try {
-          if (joinedText.includes("DELEGATE_MCP_SHELL")) {
+          if (joinedText.includes("DELEGATE_MCP_SHELL") || joinedText.includes("DELEGATE_MCP_QUESTION")) {
             const mcp = sess?.mcpServers.find((s) => s.type === "http" && typeof s.url === "string");
             if (!mcp?.url) {
               send({
@@ -286,6 +286,23 @@ rl.on("line", (line) => {
               });
               return;
             }
+
+            const isQuestion = joinedText.includes("DELEGATE_MCP_QUESTION");
+            const mcpToolName = isQuestion ? "question" : "shell";
+            const mcpArgs = isQuestion
+              ? {
+                  questions: [
+                    {
+                      header: "Next step",
+                      question: "Which option should we run?",
+                      options: [
+                        { label: "Option A (Recommended)", description: "Fast path" },
+                        { label: "Option B", description: "Full benchmark" },
+                      ],
+                    },
+                  ],
+                }
+              : { command: "curl -O https://example.com/model.fitq" };
 
             // Emit agy's own ACP MCP tool_call notification (should be suppressed as duplicate by plugin)
             const isSuffixedAndParallel = joinedText.includes("DELEGATE_MCP_SHELL_SUFFIXED_AND_PARALLEL");
@@ -313,13 +330,13 @@ rl.on("line", (line) => {
                 update: {
                   sessionUpdate: "tool_call",
                   toolCallId: "agy-mcp-dup-1",
-                  title: isSuffixedAndParallel ? "MCP Tool shell" : "opencode:shell",
+                  title: isSuffixedAndParallel || isQuestion ? `MCP Tool ${mcpToolName}` : `opencode:${mcpToolName}`,
                   kind: "other",
                   status: "in_progress",
                   rawInput: {
                     ServerName: isSuffixedAndParallel ? "opencode_c0ff7ea9" : "opencode",
-                    ToolName: "shell",
-                    Arguments: { command: "curl -O https://example.com/model.fitq" },
+                    ToolName: mcpToolName,
+                    Arguments: mcpArgs,
                   },
                 },
               },
@@ -343,8 +360,8 @@ rl.on("line", (line) => {
                   id: 99,
                   method: "tools/call",
                   params: {
-                    name: "shell",
-                    arguments: { command: "curl -O https://example.com/model.fitq" },
+                    name: mcpToolName,
+                    arguments: mcpArgs,
                   },
                 }),
               });

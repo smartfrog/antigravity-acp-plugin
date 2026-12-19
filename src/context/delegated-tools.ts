@@ -292,10 +292,13 @@ export class DelegatedToolCoordinator {
         const qIdx = run.queuedCalls.indexOf(pending);
         if (qIdx >= 0) run.queuedCalls.splice(qIdx, 1);
         run.awaitingResults.delete(callId);
+        const isQuestion = toolName.toLowerCase() === "question";
         pending.resolveMcp({
-          content:
-            `OpenCode tool "${toolName}" exceeded the synchronous MCP wait window while still running in the foreground. ` +
-            `For long-running commands, pass timeout <= 120000 or ask the user to press Ctrl+B to move it to the background.`,
+          content: isQuestion
+            ? `The interactive OpenCode "${toolName}" prompt is still open waiting for the user's answer. ` +
+              `Do not repeat the question in plain text; end your turn briefly and the user's selection will arrive on the next turn.`
+            : `OpenCode tool "${toolName}" exceeded the synchronous MCP wait window while still running in the foreground. ` +
+              `For long-running commands, pass timeout <= 120000 or ask the user to press Ctrl+B to move it to the background.`,
           isError: true,
         });
       };

@@ -55,7 +55,8 @@ function buildDefaultToolsPrompt(delegated: {
     }
     if (delegated.question) {
       lines.push(
-        `For asking the user structured multiple-choice questions, ALWAYS use the \`${delegated.question}\` tool on the \`opencode\` MCP server instead of your built-in \`ask_question\` so OpenCode renders its native interactive question UI.`,
+        `For asking the user to choose between options, clarify preferences/requirements, confirm plan decisions, or pick a next step (before starting, while working, or at the end of a turn), ALWAYS invoke the \`${delegated.question}\` tool on the \`opencode\` MCP server via \`call_mcp_tool\` instead of listing choices in plain text or calling your built-in \`ask_question\`.`,
+        `Pass \`{ "questions": [{ "header": "<short label <= 30 chars>", "question": "<complete question>", "options": [{ "label": "<1-5 words>", "description": "<explanation>" }], "multiple": false }] }\` (put the recommended option first with \`"(Recommended)"\` at the end of its label; OpenCode automatically adds a free-form "Type your own answer" option).`,
       );
     }
     lines.push("Use the other `opencode` MCP tools for OpenCode-specific capabilities you do not natively have.");

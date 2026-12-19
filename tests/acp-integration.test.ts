@@ -2043,4 +2043,99 @@ describe("ACP Integration (fake-agy stdio)", () => {
     expect(t2).toContain("turns=2");
     expect(t2).toContain("model=claude-opus-5-5/medium");
   });
+
+  it("delegates opencode:question to OpenCode (providerExecuted: false), suppresses duplicate MCP widget, and returns user selection", async () => {
+    const { client, config } = createTestClient("all");
+    const stateStore = createMemoryStore();
+    const tempStore = new TempAttachmentStore();
+    const mcpBridge = new HttpMcpBridge();
+    const delegatedCoordinator = new DelegatedToolCoordinator();
+    disposables.push(() => tempStore.cleanup());
+    disposables.push(() => delegatedCoordinator.dispose());
+    disposables.push(() => mcpBridge.dispose());
+
+    const sessionID = "oc-sess-question-del";
+    mcpBridge.updateTools(
+      [{ name: "question", description: "OpenCode question", inputSchema: { type: "object" } }],
+      async (toolName, args, signal) =>
+        delegatedCoordinator.delegateToolCall(sessionID, toolName, args, signal),
+      sessionID,
+    );
+    await mcpBridge.ensureStarted();
+
+    const model = new AntigravityLanguageModel({
+      modelId: "gemini-4-neon",
+      config,
+      acpClient: client,
+      stateStore,
+      tempStore,
+      delegatedCoordinator,
+      delegatedBatchMs: 0,
+      getTurnMetadata: () => ({ sessionID, variant: "high", cwd: process.cwd() }),
+      getMcpServers: async (sid) => {
+        const srv = mcpBridge.toAcpMcpServer(sid);
+        return srv ? [srv] : [];
+      },
+      getSystemPromptAppend: () => undefined,
+    });
+
+    const hop1Prompt: LanguageModelV3Prompt = [
+      { role: "user", content: [{ type: "text", text: "DELEGATE_MCP_QUESTION" }] },
+    ];
+    const parts1 = await collectStream((await model.doStream({ prompt: hop1Prompt })).stream);
+    const toolCalls1 = parts1.filter((p) => p.type === "tool-call");
+    const finish1 = parts1.find((p) => p.type === "finish");
+    expect(toolCalls1).toHaveLength(1);
+    expect(toolCalls1[0]!.toolName).toBe("question");
+    expect(toolCalls1[0]!.providerExecuted).toBe(false);
+    expect(JSON.parse(toolCalls1[0]!.input)).toMatchObject({
+      questions: [{ header: "Next step", question: "Which option should we run?" }],
+    });
+    expect(finish1?.type === "finish" && finish1.finishReason).toEqual({
+      unified: "tool-calls",
+      raw: "delegated_tool",
+    });
+
+    const callId = toolCalls1[0]!.toolCallId;
+    const hop2Prompt: LanguageModelV3Prompt = [
+      ...hop1Prompt,
+      {
+        role: "assistant",
+        content: [
+          {
+            type: "tool-call",
+            toolCallId: callId,
+            toolName: "question",
+            input: JSON.parse(toolCalls1[0]!.input),
+          },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: callId,
+            toolName: "question",
+            output: {
+              type: "text",
+              value: 'User has answered your questions: "Which option should we run?"="Option A (Recommended)".',
+            },
+          },
+        ],
+      },
+    ];
+    const parts2 = await collectStream((await model.doStream({ prompt: hop2Prompt })).stream);
+    const text2 = parts2
+      .filter((p) => p.type === "text-delta")
+      .map((p) => p.delta)
+      .join("");
+    const finish2 = parts2.find((p) => p.type === "finish");
+    expect(text2).toContain("MCP_RESULT:");
+    expect(text2).toContain("Option A (Recommended)");
+    expect(finish2?.type === "finish" && finish2.finishReason).toEqual({
+      unified: "stop",
+      raw: "end_turn",
+    });
+  });
 });

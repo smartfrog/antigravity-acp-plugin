@@ -564,4 +564,24 @@ describe("Delegated Tools & Per-Session MCP Routing", () => {
     });
     expect(pingRes.status).toBe(200);
   });
+
+  it("returns a question-specific message (not Ctrl+B shell advice) if a delegated question exceeds the MCP wait window", async () => {
+    const coordinator = new DelegatedToolCoordinator();
+    disposables.push(() => coordinator.dispose());
+
+    const run = makeFakeRun("s-q-timeout", "agy-q-timeout");
+    coordinator.registerRun(run);
+    const ac = new AbortController();
+    const pending = coordinator.delegateToolCall(
+      "s-q-timeout",
+      "question",
+      { questions: [{ header: "Choice", question: "Pick one", options: [] }] },
+      ac.signal,
+    );
+    ac.abort();
+    const outcome = await pending;
+    expect(outcome.isError).toBe(true);
+    expect(outcome.content).toContain("still open waiting for the user's answer");
+    expect(outcome.content).not.toContain("Ctrl+B");
+  });
 });
